@@ -4,6 +4,7 @@
 #include <polyfem/assembler/MatParams.hpp>
 #include <polyfem/utils/Types.hpp>
 #include <polyfem/utils/MatrixUtils.hpp>
+#include <polyfem/utils/Experiments.hpp>
 
 #include <polyfem/Common.hpp>
 
@@ -60,13 +61,21 @@ namespace polyfem::assembler
 
 			const T powJ = pow(det, power);
 			const double weight = weight_(p, t, el_id);
-			return T(weight) * (def_grad.transpose() * def_grad).trace() / powJ; //+ barrier<T>::value(det);
+			const T base_energy = (def_grad.transpose() * def_grad).trace() / powJ;
+			const double normalization = normalized_(p, t, el_id) != 0 ? size() : 1;
+			const double k = power_(p, t, el_id);
+			if (experiments::settings().subtract_rest_value)
+				// minus the minimum (d / n)^k: the value changes, its derivatives do not
+				return T(weight) * (pow(base_energy / T(normalization), k) - T(std::pow(size() / normalization, k)));
+			return T(weight) * pow(base_energy / T(normalization), k);
 		}
 
 	private:
 		bool use_rest_pose(const RowVectorNd &p, const double t, const int el_id) const;
 		GenericMatParam use_rest_pose_;
 		GenericMatParam weight_;
+		GenericMatParam power_{"power"};
+		GenericMatParam normalized_{"normalized"};
 
 		template <int dimt, class T>
 		static Eigen::Matrix<T, dimt, dimt> get_standard(const int dim, const bool use_rest_pose)
@@ -99,6 +108,28 @@ namespace polyfem::assembler
 
 			return res;
 		}
+
+	public:
+		/// With experiments/robust_jacobian and a conservative inversion check,
+		/// det F is taken from the robust evaluation the checks use
+		/// (ElementAssemblyValues::eval_deformed_jacobian_determinant), as the
+		/// ratio of the reference dets of the deformed and rest maps, rather
+		/// than from F in floating point; the energy, gradient and Hessian are
+		/// those of W(F, J) = w (S(tr(F^T F)) / J^(2/d) / n)^power with dJ/dF
+		/// from F (n = d if normalized, else 1; S the softening of
+		/// experiments/softening_eps, identity if 0). Otherwise the
+		/// GenericElastic path.
+		using GenericElastic<AMIPSEnergy>::assemble_energy;
+		using GenericElastic<AMIPSEnergy>::assemble_gradient;
+		using GenericElastic<AMIPSEnergy>::assemble_hessian;
+		double compute_energy(const NonLinearAssemblerData &data) const override;
+		Eigen::VectorXd assemble_gradient(const NonLinearAssemblerData &data) const override;
+		void assemble_hessian(const NonLinearAssemblerData &data, LocalHessian &hessian) const override;
+
+	private:
+		bool uses_robust_path(const NonLinearAssemblerData &data) const;
+		/// Any of the outputs may be null.
+		void robust_assemble(const NonLinearAssemblerData &data, double *energy, Eigen::VectorXd *gradient, LocalHessian *hessian) const;
 
 	public:
 		Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, 0, 3, 3> gradient(

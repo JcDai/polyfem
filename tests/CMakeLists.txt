@@ -7,8 +7,14 @@ set(test_sources
   test_bases.cpp
   test_clipping.cpp
   test_cmesh.cpp
+  test_mesh3d_storage.cpp
+  test_mesh_geometry.cpp
+  test_mesh_readers.cpp
+  test_mmg_remesh.cpp
   test_collision_proxy.cpp
   test_geometry_utils.cpp
+  test_growth_elasticity.cpp
+  test_growth_law.cpp
   test_hdf5.cpp
   test_interpolation.cpp
   test_jacobian.cpp
@@ -67,6 +73,13 @@ target_link_libraries(unit_tests PUBLIC polyfem::polyspline)
 
 include(polyfem_diff)
 target_link_libraries(unit_tests PUBLIC polyfem::diff)
+
+# The Jacobian tests walk miso's generated subdomains directly, to check that
+# their subdivision numbering matches polyfem's quadrature refinement.
+if(TARGET miso)
+    target_link_libraries(unit_tests PRIVATE miso)
+    polyfem_use_miso_intervals(unit_tests "${CMAKE_CURRENT_SOURCE_DIR}/test_jacobian.cpp")
+endif()
 
 ################################################################################
 # Compiler options

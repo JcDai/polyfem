@@ -1,6 +1,7 @@
 #include <polyfem/State.hpp>
 
 #include <polyfem/Units.hpp>
+#include <polyfem/assembler/AssemblerUtils.hpp>
 
 #include <polyfem/io/ResourceIO.hpp>
 #include <polyfem/io/Checkpoint.hpp>
@@ -10,7 +11,6 @@
 #include <polyfem/mesh/mesh2D/Mesh2D.hpp>
 #include <polyfem/mesh/mesh3D/Mesh3D.hpp>
 
-#include <polyfem/utils/GeogramUtils.hpp>
 #include <polyfem/utils/JSONUtils.hpp>
 #include <polyfem/utils/Logger.hpp>
 #include <polyfem/utils/StringUtils.hpp>
@@ -30,12 +30,10 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 
 #include <ipc/utils/logger.hpp>
-#ifdef POLYFEM_WITH_ITR
-#include <wmtk/utils/Logger.hpp>
-#endif
 
 #include <igl/Timer.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <filesystem>
@@ -69,6 +67,39 @@ namespace polyfem
 
 	namespace
 	{
+		std::string formulation_from_args(const json &args)
+		{
+			if (!args.contains("materials") || args["materials"].is_null())
+				return "";
+
+			if (args["materials"].is_array())
+			{
+				std::string current;
+				for (const auto &m : args["materials"])
+				{
+					const std::string tmp = m["type"];
+					if (current.empty())
+						current = tmp;
+					else if (current != tmp)
+					{
+						if (assembler::AssemblerUtils::is_elastic_material(current)
+							&& assembler::AssemblerUtils::is_elastic_material(tmp))
+						{
+							current = "MultiModels";
+						}
+						else
+						{
+							return "";
+						}
+					}
+				}
+
+				return current;
+			}
+
+			return args["materials"].value("type", "");
+		}
+
 		std::string resolve_output_path(const std::string &output_dir, const std::string &path)
 		{
 			if (output_dir.empty() || path.empty() || std::filesystem::path(path).is_absolute())
@@ -163,10 +194,7 @@ namespace polyfem
 		}
 	} // namespace
 
-	State::State()
-	{
-		GeogramUtils::instance().initialize();
-	}
+	State::State() = default;
 
 	void State::init_logger(
 		const std::string &log_file,
@@ -205,19 +233,11 @@ namespace polyfem
 		const spdlog::level::level_enum log_level)
 	{
 		set_logger(std::make_shared<spdlog::logger>("polyfem", sinks.begin(), sinks.end()));
-		GeogramUtils::instance().set_logger(logger());
 
 		ipc::set_logger(std::make_shared<spdlog::logger>("ipctk", sinks.begin(), sinks.end()));
 
-#ifdef POLYFEM_WITH_ITR
-		wmtk::set_logger(std::make_shared<spdlog::logger>("wmtk", sinks.begin(), sinks.end()));
-#endif
-
 		logger().set_level(spdlog::level::trace);
 		ipc::logger().set_level(spdlog::level::trace);
-#ifdef POLYFEM_WITH_ITR
-		wmtk::logger().set_level(spdlog::level::trace);
-#endif
 
 		set_log_level(log_level);
 	}
@@ -365,7 +385,7 @@ namespace polyfem
 			args["contact"]["periodic"] = false;
 		}
 
-		const std::string formulation = varform::formulation_from_args(args);
+		const std::string formulation = formulation_from_args(args);
 		if (formulation.empty())
 		{
 			logger().error("specify some 'materials'");
@@ -374,12 +394,14 @@ namespace polyfem
 
 		variational_formulation = varform::VarFormFactory::create(formulation, args, *resources_, is_adjoint_optimization);
 		if (!variational_formulation)
-			throw std::runtime_error("polyfem::State is varform-only; use polyfem::legacy::State for " + formulation + ".");
+			throw std::runtime_error("Unsupported configuration for formulation " + formulation + ".");
 
 		logger().info("Using variational formulation: {}", variational_formulation->name());
 		args["contact"]["_dhat_was_explicit"] = contact_dhat_was_explicit;
 		variational_formulation->init(formulation, units, args, output_dir);
 		args["contact"].erase("_dhat_was_explicit");
+
+		variational_formulation->validate_time_dependence();
 	}
 
 	void State::init(const io::CheckpointReader &checkpoint, const bool strict_validation)
@@ -399,48 +421,20 @@ namespace polyfem
 			log_and_throw_error(
 				"Checkpoint formulation '{}' is incompatible with configured formulation '{}'.",
 				checkpoint_->get().metadata().formulation, variational_formulation->name());
-		if (std::abs(args["time"]["dt"].get<double>() - checkpoint_->get().metadata().dt) > 1e-12)
-			log_and_throw_error("Checkpoint dt is incompatible with its continuation configuration.");
-		if (std::abs(args["time"]["t0"].get<double>() - checkpoint_->get().metadata().time) > 1e-12)
-			log_and_throw_error("Checkpoint time is incompatible with its continuation configuration.");
+		if (is_param_valid(args, "time"))
+		{
+			if (std::abs(args["time"]["dt"].get<double>() - checkpoint.metadata().dt) > 1e-12)
+				log_and_throw_error("Checkpoint dt is incompatible with its continuation configuration.");
+			if (std::abs(args["time"]["t0"].get<double>() - checkpoint.metadata().time) > 1e-12)
+				log_and_throw_error("Checkpoint time is incompatible with its continuation configuration.");
+		}
+		else if (checkpoint.metadata().dt != 0)
+			log_and_throw_error("A static checkpoint must have a zero time step.");
 	}
 
 	void State::set_max_threads(const int max_threads)
 	{
 		NThread::get().set_num_threads(max_threads);
-	}
-
-	void State::set_mesh(
-		GEO::Mesh &meshin,
-		const std::function<int(const size_t, const std::vector<int> &, const RowVectorNd &, bool)> &boundary_marker,
-		bool non_conforming,
-		bool skip_boundary_sideset)
-	{
-		igl::Timer timer;
-		timer.start();
-		logger().info("Loading mesh...");
-
-		std::unique_ptr<Mesh> mesh = Mesh::create(
-			mesh::MeshReader::from_geogram(meshin), non_conforming);
-		if (!mesh)
-		{
-			logger().error("Unable to load the mesh");
-			return;
-		}
-
-		RowVectorNd min, max;
-		mesh->bounding_box(min, max);
-
-		logger().info("mesh bb min [{}], max [{}]", min, max);
-
-		if (!skip_boundary_sideset)
-			mesh->compute_boundary_ids(boundary_marker);
-
-		timer.stop();
-		logger().info(" took {}s", timer.getElapsedTime());
-
-		assert(variational_formulation != nullptr);
-		variational_formulation->set_mesh(std::move(mesh), timer.getElapsedTime());
 	}
 
 	void State::load_mesh(const bool non_conforming)
@@ -485,13 +479,40 @@ namespace polyfem
 		if constexpr (true)
 #endif
 		{
+			// The conservative checks are backed by miso-generated solvers that
+			// only cover simplices (triangles P1-P4, tetrahedra P1-P3), so quad,
+			// hex, prism and pyramid meshes fall back to the discrete check.
+			// Say so: silently downgrading a requested guarantee is worse than
+			// refusing it, and scenes usually inherit this from a shared base.
+			if (args["solver"]["advanced"]["check_inversion"] != "Discrete")
+			{
+#ifdef POLYFEM_WITH_MISO
+				logger().warn(
+					"Conservative inversion check requested but the mesh is not simplicial; "
+					"falling back to \"Discrete\". Inversion between quadrature points will not be detected.");
+#else
+				logger().warn(
+					"Conservative inversion check requested but this build has POLYFEM_WITH_MISO=OFF; "
+					"falling back to \"Discrete\". Inversion between quadrature points will not be detected.");
+#endif
+			}
 			args["space"]["advanced"]["count_flipped_els_continuous"] = false;
 			args["output"]["paraview"]["options"]["jacobian_validity"] = false;
 			args["solver"]["advanced"]["check_inversion"] = "Discrete";
 		}
 		else if (args["solver"]["advanced"]["check_inversion"] != "Discrete")
 		{
-			args["space"]["advanced"]["use_corner_quadrature"] = true;
+			// With linear displacement and geometry the Jacobian is constant per
+			// element: the check still runs, but it never refines, and every rule
+			// gives the same elastic energy, so keep the cheaper standard one.
+			// Orders read from a file are not resolved yet; assume high order.
+			const json &order = args["space"]["discr_order"];
+			const bool linear_order =
+				order.is_number_integer()
+					? order.get<int>() == 1
+					: order.is_array() && std::all_of(order.begin(), order.end(), [](const json &body) { return body["order"] == 1; });
+			if (!(linear_order && mesh->is_linear() && !args["space"]["use_p_ref"]))
+				args["space"]["advanced"]["use_corner_quadrature"] = true;
 		}
 		// FIXME: this is a temporary workaround to avoid incorrect Jacobian validity results for non-simplicial meshes when using discrete inversion checking. We should instead implement proper Jacobian validity checking for non-simplicial meshes.
 		assert(variational_formulation != nullptr);

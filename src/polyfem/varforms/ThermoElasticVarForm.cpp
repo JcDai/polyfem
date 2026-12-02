@@ -218,13 +218,21 @@ namespace polyfem::varform
 		const json &args,
 		const std::string &out_path)
 	{
+		for (const std::string field : {"pressure_boundary", "pressure_cavity"})
+		{
+			const json::json_pointer path("/boundary_conditions/" + field);
+			if (args.contains(path) && !args.at(path).empty())
+				log_and_throw_error("{} does not support boundary_conditions.{}.", formulation, field);
+		}
+
 		VarForm::init(formulation, units, args, out_path);
 		read_material_space_ids(args);
 
 		const bool is_time_dependent = args.contains("time") && !args["time"].is_null();
 
 		primary_assembler_ = assembler::AssemblerUtils::make_assembler(elastic_formulation_);
-		if (args["solver"]["advanced"]["check_inversion"] == "Conservative")
+		const solver::ElementInversionCheck check_inversion = args["solver"]["advanced"]["check_inversion"];
+		if (solver::is_conservative(check_inversion))
 		{
 			if (auto elastic_assembler = std::dynamic_pointer_cast<assembler::ElasticityAssembler>(primary_assembler_))
 				elastic_assembler->set_use_robust_jacobian();
@@ -378,7 +386,6 @@ namespace polyfem::varform
 			boundary_);
 
 		problem->update_nodes(space_.space_in_node_to_node);
-		mesh.update_nodes(space_.space_in_node_to_node);
 		build_displacement_boundary(mesh);
 
 		const int n_fe_bases = space_.n_bases;
@@ -457,13 +464,13 @@ namespace polyfem::varform
 			mesh.dimension());
 
 		problem->setup_nodal_bc(
-			mesh,
+			space_.mesh_nodes.get(),
 			assembler::BoundaryKind::Dirichlet,
 			displacement_space_id_,
 			space_.n_bases,
 			boundary_.dirichlet_nodes);
 		problem->setup_nodal_bc(
-			mesh,
+			space_.mesh_nodes.get(),
 			assembler::BoundaryKind::Neumann,
 			displacement_space_id_,
 			space_.n_bases,
@@ -471,7 +478,7 @@ namespace polyfem::varform
 
 		for (const int n_id : boundary_.dirichlet_nodes)
 		{
-			const int tag = mesh.get_node_id(n_id);
+			const int tag = space_.node_tag(n_id);
 			for (int d = 0; d < mesh.dimension(); ++d)
 				if (problem->is_nodal_dimension_dirichlet(n_id, tag, d, displacement_space_id_))
 					boundary_.boundary_nodes.push_back(n_id * mesh.dimension() + d);
@@ -535,13 +542,13 @@ namespace polyfem::varform
 			/*value_dim=*/1);
 
 		temperature_problem_->setup_nodal_bc(
-			mesh,
+			temperature_space_.mesh_nodes.get(),
 			assembler::BoundaryKind::Dirichlet,
 			temperature_space_id_,
 			temperature_space_.n_bases,
 			temperature_boundary_.dirichlet_nodes);
 		temperature_problem_->setup_nodal_bc(
-			mesh,
+			temperature_space_.mesh_nodes.get(),
 			assembler::BoundaryKind::Neumann,
 			temperature_space_id_,
 			temperature_space_.n_bases,
@@ -563,7 +570,7 @@ namespace polyfem::varform
 		rhs_solver_params["Pardiso"]["mtype"] = -2;
 
 		solve_data_.rhs_assembler = std::make_shared<assembler::RhsAssembler>(
-			*primary_assembler_, *mesh_, &obstacle,
+			*primary_assembler_, *mesh_, space_.mesh_nodes.get(), &obstacle,
 			boundary_.dirichlet_nodes, boundary_.neumann_nodes,
 			boundary_.dirichlet_nodes_position, boundary_.neumann_nodes_position,
 			space_.n_bases, mesh_->dimension(), space_.basis_list(), space_.geometry_basis_list(),
@@ -574,7 +581,7 @@ namespace polyfem::varform
 		rhs_assembler_ = solve_data_.rhs_assembler;
 
 		temperature_rhs_assembler_ = std::make_shared<assembler::RhsAssembler>(
-			*temperature_assembler_, *mesh_, nullptr,
+			*temperature_assembler_, *mesh_, temperature_space_.mesh_nodes.get(), nullptr,
 			temperature_boundary_.dirichlet_nodes, temperature_boundary_.neumann_nodes,
 			temperature_boundary_.dirichlet_nodes_position, temperature_boundary_.neumann_nodes_position,
 			temperature_space_.n_bases, /*size=*/1,

@@ -20,9 +20,111 @@
             "constraints",
             "output",
             "input",
-            "tests"
+            "tests",
+            "experiments"
         ],
         "doc": "Root of the configuration file."
+    },
+    {
+        "pointer": "/experiments",
+        "default": null,
+        "type": "object",
+        "optional": [
+            "robust_jacobian",
+            "softening_eps",
+            "subtract_rest_value",
+            "adaptive_elastic_stiffness",
+            "check_inversion_retry",
+            "energy_trace",
+            "deep_leaf_depth"
+        ],
+        "doc": "Experimental options, all off by default. They apply to the whole process."
+    },
+    {
+        "pointer": "/experiments/robust_jacobian",
+        "default": false,
+        "type": "bool",
+        "doc": "AMIPS takes det F from the robust (certified) evaluation the conservative inversion checks use, as the ratio of the reference determinants of the deformed and rest maps, instead of from F in floating point. Only used with a conservative inversion check (solver/advanced/check_inversion)."
+    },
+    {
+        "pointer": "/experiments/softening_eps",
+        "default": 0,
+        "type": "float",
+        "min": 0,
+        "doc": "Softening of AMIPS: tr(F^T F) is replaced by S(T) = T + eps (1 - T/eps)^3 for T < eps, which keeps the energy finite as F shrinks to zero while keeping it C2 and at or above the unsoftened value. 0 disables it. Requires robust_jacobian."
+    },
+    {
+        "pointer": "/experiments/subtract_rest_value",
+        "default": false,
+        "type": "bool",
+        "doc": "Subtract from the AMIPS energy its pointwise minimum (d/n)^power, its value at the rest pose, so the elastic energy is 0 at rest instead of a constant that can dominate the total in floating point. Changes the value only, not the gradient or Hessian."
+    },
+    {
+        "pointer": "/experiments/adaptive_elastic_stiffness",
+        "default": null,
+        "type": "object",
+        "optional": [
+            "enabled",
+            "max_scale",
+            "det_threshold"
+        ],
+        "doc": "Adaptive elastic stiffness, following IPC's adaptive barrier stiffness: the elastic form's weight kappa (a multiplier on the material weight) is set at the start of each nonlinear solve by balancing the elastic gradient against the other forms' gradients, clamped to [1, max_scale], and doubled after an accepted step when the smallest det F over the elastic quadrature points is below det_threshold and decreasing."
+    },
+    {
+        "pointer": "/experiments/adaptive_elastic_stiffness/enabled",
+        "default": false,
+        "type": "bool",
+        "doc": "Enable the adaptive elastic stiffness."
+    },
+    {
+        "pointer": "/experiments/adaptive_elastic_stiffness/max_scale",
+        "default": 100,
+        "type": "float",
+        "min": 1,
+        "doc": "Largest kappa, as a multiple of the configured material weight (IPC uses 100)."
+    },
+    {
+        "pointer": "/experiments/adaptive_elastic_stiffness/det_threshold",
+        "default": 1e-9,
+        "type": "float",
+        "min": 0,
+        "doc": "kappa is doubled when the smallest det F over the elastic quadrature points is below this and decreasing (IPC's distance threshold is 1e-9 times the bounding box diagonal)."
+    },
+    {
+        "pointer": "/experiments/check_inversion_retry",
+        "default": null,
+        "type": "object",
+        "optional": [
+            "enabled",
+            "max_retries"
+        ],
+        "doc": "When the continuous inversion check cuts a step, refine the blocking element's quadrature at the current point and, if that changed the quadrature, recompute the direction there instead of taking the truncated step. With the static check, a rejected step that refined the quadrature likewise recomputes the direction instead of counting as a failed line search (which moves on to the next descent strategy); a rejection that changes nothing (the check gave up, or nothing is left to refine) lets the line search back off along the current direction instead."
+    },
+    {
+        "pointer": "/experiments/check_inversion_retry/enabled",
+        "default": false,
+        "type": "bool",
+        "doc": "Enable recomputing the direction after a cut (continuous) or rejected (static) step."
+    },
+    {
+        "pointer": "/experiments/check_inversion_retry/max_retries",
+        "default": 5,
+        "type": "int",
+        "min": 0,
+        "doc": "Most recomputations between two accepted steps; after that the truncated step is taken (continuous) or the rejection counts as a failed line search (static)."
+    },
+    {
+        "pointer": "/experiments/energy_trace",
+        "default": "",
+        "type": "string",
+        "doc": "Directory to write the energy trace to (iterations.csv: every form's weighted energy, the gradient norms and the elastic weight after each accepted step; plot with tools/plot_energy_terms.py). Empty disables it."
+    },
+    {
+        "pointer": "/experiments/deep_leaf_depth",
+        "default": 0,
+        "type": "int",
+        "min": 0,
+        "doc": "Deep-leaf quadrature; 0 disables it (refinement adds two levels per capped step). When set, the witness of a capped (continuous check) or rejected (static check) step is merged into the element's quadrature tree in full down to this depth, and a witness deeper than that gives its leaf one point carrying the leaf's mass, at the minimum of det F in the leaf (Newton search); in a leaf touching a degenerate corner (solver/advanced/degenerate_edges) it is a directional node: the limit of F at the corner along the direction within the leaf that minimizes det F (grid and Newton search)."
     },
     {
         "pointer": "/common",
@@ -1130,12 +1232,17 @@
             "dhat_percentage",
             "epsv",
             "friction_coefficient",
+            "use_esp_formulation",
             "use_convergent_formulation",
             "use_area_weighting",
             "use_improved_max_operator",
             "use_physical_barrier",
+            "collision_set_type",
+            "skip_obstacles",
+            "barrier",
             "collision_mesh",
             "use_gcp_formulation",
+            "esp_params",
             "alpha_n",
             "alpha_t",
             "min_distance_ratio",
@@ -1144,6 +1251,61 @@
             "adhesion"
         ],
         "doc": "Contact handling parameters."
+    },
+    {
+        "pointer": "/contact/esp_params",
+        "type": "object",
+        "default": null,
+        "optional": [
+            "dbar_factor",
+            "quadrature_order",
+            "area_weights",
+            "normalize_weights"
+        ]
+    },
+    {
+        "pointer": "/contact/esp_params/dbar_factor",
+        "type": "float",
+        "default": 1.0,
+        "doc": "Multiplied by dhat to get the activation distance of edge-edge contact points. 1.0 treats them as any other; 0.0 disables them."
+    },
+    {
+        "pointer": "/contact/esp_params/quadrature_order",
+        "type": "int",
+        "default": 1,
+        "min": 0,
+        "doc": "Quadrature order for high-order contact."
+    },
+    {
+        "pointer": "/contact/esp_params/area_weights",
+        "default": true,
+        "type": "bool",
+        "doc": "Weigh quadrature points by area in high-order contact potential."
+    },
+    {
+        "pointer": "/contact/esp_params/normalize_weights",
+        "default": true,
+        "type": "bool",
+        "doc": "Normalize quadrature weights in high-order contact potential."
+    },
+    {
+        "pointer": "/contact/barrier",
+        "default": "default",
+        "type": "string",
+        "options": [
+            "default",
+            "log",
+            "normalized_log",
+            "linear_inverse",
+            "quadratic_inverse",
+            "two_stage"
+        ],
+        "doc": "Barrier function for contact. 'default' uses the default barrier for each contact model. Options: 'log' (ClampedLogBarrier), 'normalized_log' (NormalizedClampedLogBarrier), 'linear_inverse' (InversePowerBarrier with p=1), 'quadratic_inverse' (InversePowerBarrier with p=2), 'two_stage' (TwoStageBarrier)."
+    },
+    {
+        "pointer": "/contact/use_esp_formulation",
+        "default": false,
+        "type": "bool"
     },
     {
         "pointer": "/contact/use_adaptive_dhat",
@@ -1237,6 +1399,18 @@
         "doc": "If using the convergent formulation, whether or not to use physical barrier stiffness. Currently not implemented."
     },
     {
+        "pointer": "/contact/collision_set_type",
+        "default": "IPC",
+        "type": "string",
+        "doc": "Type of collision set to use. Options: \"IPC\", \"IMPROVED_MAX_APPROX\", \"OGC\"."
+    },
+    {
+        "pointer": "/contact/skip_obstacles",
+        "default": false,
+        "type": "bool",
+        "doc": "If true, skip obstacle primitives when building the collision set."
+    },
+    {
         "pointer": "/contact/collision_mesh",
         "type": "object",
         "required": [
@@ -1302,7 +1476,7 @@
         "type": "int",
         "default": 0,
         "min": 0,
-        "doc": "Lattice order for tessellation_type=max_order (0 = automatic: the globally maximal element order). Larger values sample the boundary finer; 1 gives the corner-only linear proxy."
+        "doc": "Number of segments per original boundary edge in 2D, or face lattice order in 3D, for tessellation_type=max_order (0 = automatic: the globally maximal element order). Larger values sample the boundary finer; 1 gives the corner-only linear proxy."
     },
     {
         "pointer": "/contact/collision_mesh/enabled",
@@ -1407,6 +1581,7 @@
         "type": "object",
         "optional": [
             "initial_weight",
+            "error",
             "scaling",
             "max_weight",
             "eta",
@@ -1475,7 +1650,8 @@
             "tangential_adhesion_iterations",
             "friction_convergence_tol",
             "barrier_stiffness",
-            "initial_barrier_stiffness"
+            "initial_barrier_stiffness",
+            "dhat_epsilon_scale"
         ],
         "doc": "Settings for contact handling in the solver."
     },
@@ -1484,6 +1660,13 @@
         "default": 1,
         "type": "float",
         "doc": "Initial barrier stiffness if adaptive barrier is used."
+    },
+    {
+        "pointer": "/solver/contact/dhat_epsilon_scale",
+        "default": 1e-9,
+        "min": 0,
+        "type": "float",
+        "doc": "Passed to ipc::update_barrier_stiffness during the adaptive per-step update: the stiffness is doubled only while the minimum distance is below dhat_epsilon_scale * bbox_diagonal and still decreasing. Only used when barrier_stiffness is 'adaptive' and the simulation is time dependent. Defaults to the ipc-toolkit default (1e-9)."
     },
     {
         "pointer": "/solver/contact/CCD",
@@ -1624,15 +1807,22 @@
         "default": "Discrete",
         "options": [
             "Discrete",
-            "Conservative"
+            "ConservativeStatic",
+            "ConservativeContinuous"
         ],
-        "doc": "The method for checking if any element is flipped. \"Discrete\" skips the check; \"Conservative\" uses continuous CCD (max_time_step) to guarantee no inversion along the step."
+        "doc": "How to keep elements from inverting. \"Discrete\" performs no geometric check: inversion is only noticed when the energy sampled at the quadrature points turns non-finite, so inversion between sample points is missed. \"ConservativeStatic\" certifies that each step the line search accepts is inversion-free over the whole element, refining the quadrature where it is not, and is the conservative substitute for that sampling. \"ConservativeContinuous\" certifies the entire segment between two configurations and caps the step accordingly, which is strictly stronger but costs more. Both conservative modes require simplicial meshes and a MISO-enabled build."
     },
     {
         "pointer": "/solver/advanced/jacobian_threshold",
         "type": "float",
         "default": 0,
-        "doc": "."
+        "doc": "Minimum Jacobian determinant an element must keep for the conservative inversion check to accept it. 0 forbids only actual inversion; a small positive value additionally rejects near-degenerate elements. Ignored when check_inversion is \"Discrete\"."
+    },
+    {
+        "pointer": "/solver/advanced/degenerate_edges",
+        "type": "string",
+        "default": "",
+        "doc": "File of directed edges, one pair of zero-based input mesh point rows per line: an element corner and the control point next to it on an incident edge, collapsed onto it. Requires a conservative check_inversion and cubic Bernstein elements (one collapsed control point per corner for triangles, one or two for tetrahedra; the collapse must hold throughout the simulation). The conservative checks then allow det J to vanish at those corners, and every element is checked with the degenerate solvers and integrated with an interior quadrature rule of positive weights."
     },
     {
         "pointer": "/solver/advanced/conservative_max_iter",
@@ -1652,6 +1842,7 @@
             "check_inversion",
             "jacobian_threshold",
             "conservative_max_iter",
+            "degenerate_edges",
             "characteristic_length",
             "characteristic_force_density"
         ],
@@ -1737,6 +1928,17 @@
         "spec_file": "elastic-material-parameters.json"
     },
     {
+        "pointer": "/materials/*/elastic_material/models",
+        "type": "list",
+        "default": [],
+        "doc": "List of elastic models used by a nested elastic_material MaterialSum"
+    },
+    {
+        "pointer": "/materials/*/elastic_material/models/*",
+        "type": "include",
+        "spec_file": "elastic-material-parameters.json"
+    },
+    {
         "pointer": "/boundary_conditions",
         "default": null,
         "type": "object",
@@ -1749,7 +1951,8 @@
             "pressure_boundary",
             "pressure_cavity",
             "obstacle_displacements",
-            "periodic"
+            "periodic",
+            "growth_nodal_field"
         ],
         "doc": "The settings for boundary conditions."
     },
@@ -1870,6 +2073,12 @@
         "pointer": "/boundary_conditions/dirichlet_boundary/*",
         "type": "string",
         "doc": "Dirichlet boundary condition loaded from a file, <node_id> <bc values>, 1 for scalar, 2/3 for tensor depending on dimension. If the file has a .json extension, it is instead read as an array of Dirichlet boundary condition objects and expanded inline."
+    },
+    {
+        "pointer": "/boundary_conditions/growth_nodal_field",
+        "type": "string",
+        "default": "",
+        "doc": "Path to a per-mesh-vertex growth (theta) file; when set, every growth DOF is Dirichlet with these values (GrowthElasticity only)."
     },
     {
         "pointer": "/boundary_conditions/neumann_boundary",
@@ -2328,9 +2537,16 @@
         "type": "object",
         "optional": [
             "weight",
-            "data"
+            "data",
+            "name"
         ],
         "doc": "constraint hdf5 file for soft constraint w||Ax-b||^2. The file must contain these datasets: weight w, local2global, dense/sparse matrix A, and vector b. The colums of b nees to be the same as the dimentionality of the problem. if A is sparse it should contain A_triplets/value A_triplets/cols A_triplets/rows A_triplets/shape"
+    },
+    {
+        "pointer": "/constraints/soft/*/name",
+        "default": "",
+        "type": "string",
+        "doc": "Optional name for this energy term in the per-iteration log."
     },
     {
         "pointer": "/constraints/soft/*/weight",
@@ -2406,6 +2622,7 @@
         "type": "object",
         "optional": [
             "file_name",
+            "async",
             "vismesh_rel_area",
             "skip_frame",
             "high_order_mesh",
@@ -2417,6 +2634,12 @@
             "options"
         ],
         "doc": "Output in paraview format"
+    },
+    {
+        "pointer": "/output/paraview/async",
+        "default": true,
+        "type": "bool",
+        "doc": "Write timestep output with the configured threading backend and one pending frame."
     },
     {
         "pointer": "/output/paraview/file_name",
@@ -2498,9 +2721,16 @@
             "nodes",
             "forces",
             "force_high_order",
-            "jacobian_validity"
+            "jacobian_validity",
+            "obstacle_volume"
         ],
         "doc": "Optional fields in the output"
+    },
+    {
+        "pointer": "/output/paraview/options/obstacle_volume",
+        "default": true,
+        "type": "bool",
+        "doc": "If true and the obstacle was loaded from a tetrahedral mesh, export the obstacle in volumetric (tet) form instead of its surface in the paraview output."
     },
     {
         "pointer": "/output/paraview/options/use_hdf5",

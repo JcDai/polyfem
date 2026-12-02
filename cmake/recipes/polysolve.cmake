@@ -8,4 +8,15 @@ endif()
 message(STATUS "Third-party: creating target 'polysolve'")
 
 include(CPM)
-CPMAddPackage("gh:polyfem/polysolve#a7727e33398ff4ab703bb593e1f06041c237c600")
+
+CPMDeclarePackage(eigen NAME eigen GIT_REPOSITORY https://eigen.googlesource.com/mirror GIT_TAG 5.0.1 DOWNLOAD_ONLY ON)
+
+# Backport the step-acceptance hook and conservative step rounding from 7ab0a759.
+find_package(Git REQUIRED)
+CPMAddPackage(
+    NAME polysolve
+    GITHUB_REPOSITORY polyfem/polysolve
+    GIT_TAG 621e8fb3889717a33c4fa33a608052e9d7459e63
+    PATCH_COMMAND "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_LIST_DIR}/../patches/polysolve_step_acceptance.patch"
+          COMMAND "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_LIST_DIR}/../patches/polysolve_direction_recompute.patch"
+)

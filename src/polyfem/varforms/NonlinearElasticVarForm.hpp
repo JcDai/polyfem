@@ -3,6 +3,7 @@
 #include <polyfem/varforms/ElasticVarForm.hpp>
 
 #include <polyfem/assembler/PressureAssembler.hpp>
+#include <polyfem/assembler/MacroStrain.hpp>
 #include <polyfem/assembler/ViscousDamping.hpp>
 #include <polyfem/solver/SolveData.hpp>
 
@@ -17,6 +18,8 @@ namespace polyfem::varform
 	public:
 		using ElasticVarForm::ElasticVarForm;
 		void init(const std::string &formulation, const Units &units, const json &args, const std::string &out_path) override;
+		void enable_solve_diagnostics() { solve_diagnostics_enabled_ = true; }
+		void save_last_accepted_result() const;
 
 		bool is_contact_enabled() const override
 		{
@@ -38,7 +41,8 @@ namespace polyfem::varform
 		void update_barrier_stiffness_for_embedding(const Eigen::VectorXd &solution);
 		bool save_timestep_for_embedding(
 			double time, int step, double dt, const Eigen::MatrixXd &solution,
-			paraviewo::VTMWriter &vtm, const std::string &block_prefix) const;
+			paraviewo::VTMWriter &vtm, const std::string &block_prefix,
+			io::OutGeometryData::WriteJobs *writes = nullptr) const;
 
 		int embedding_ndof() const;
 		const std::vector<std::shared_ptr<solver::Form>> &embedding_forms() const { return forms; }
@@ -60,6 +64,10 @@ namespace polyfem::varform
 			ipc::CollisionMesh &collision_mesh);
 
 	protected:
+		io::OutputFieldFunction snapshot_output_fields(
+			const Eigen::MatrixXd &solution, const io::OutGeometryData::ExportOptions &opts,
+			const io::OutputSpace &space, double time, double dt) const override;
+
 		void reset() override;
 		void set_obstacle(mesh::Obstacle &&obstacle) override;
 		void load_mesh(const mesh::Mesh &mesh, const json &args) override;
@@ -75,6 +83,14 @@ namespace polyfem::varform
 			const std::string &state_prefix,
 			const InitialConditionOverride *initial_condition_override = nullptr);
 		virtual void init_forms(const json &args, int dim, Eigen::MatrixXd &sol, double t);
+		bool has_macro_strain() const;
+		Eigen::VectorXd init_homogenization_solve(
+			Eigen::MatrixXd &solution,
+			double time,
+			const InitialConditionOverride *initial_condition_override);
+		void solve_homogenization_step(
+			int step, double time, Eigen::VectorXd &extended_solution,
+			Eigen::MatrixXd &solution, const ForwardStepCallback &post_step);
 		virtual void solve_tensor_nonlinear(int step, Eigen::MatrixXd &sol, bool init_lagging = true);
 
 		std::shared_ptr<assembler::PressureAssembler> build_pressure_assembler() const;
@@ -91,11 +107,21 @@ namespace polyfem::varform
 
 		mesh::Obstacle obstacle;
 
+		/// Prescribed macro displacement-gradient values and fixed components.
+		assembler::MacroStrainValue macro_strain_constraint_;
+		/// For periodic structure, displacement u = periodic fluctuation ũ + macro strain GX.
+		/// displacement_gradient_ := G.
+		Eigen::MatrixXd displacement_gradient_;
 		solver::SolveData solve_data_;
 		std::vector<std::shared_ptr<solver::Form>> forms;
 		bool contact_dhat_was_explicit_ = false;
 
 		int n_obstacle_vertices() const override { return obstacle.n_vertices(); }
+
+	private:
+		void save_static_rejection(const solver::ElasticForm::StaticRejection &rejection, const solver::ElasticForm::QuadratureSnapshot &after_refinement, double time);
+		bool solve_diagnostics_enabled_ = false;
+		int static_rejection_exports_ = 0;
 	};
 
 	class NonlinearElasticTransientVarForm : public NonlinearElasticVarForm

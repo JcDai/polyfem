@@ -27,6 +27,9 @@ namespace polyfem::assembler
 				const std::string model_name = model["type"];
 
 				const auto assembler = AssemblerUtils::make_assembler(model_name);
+				if (use_robust_jacobian)
+					if (const auto elastic = std::dynamic_pointer_cast<ElasticityAssembler>(assembler))
+						elastic->set_use_robust_jacobian();
 				// cast assembler to elasticity assembler
 				assemblers_.emplace_back(std::dynamic_pointer_cast<NLAssembler>(assembler));
 				assert(assemblers_.back() != nullptr);
@@ -42,6 +45,16 @@ namespace polyfem::assembler
 				model[MATERIAL_ELEMENT_INDEX] = params[MATERIAL_ELEMENT_INDEX];
 			assemblers_[i]->add_multimaterial(index, model, units, resources);
 		}
+	}
+
+	void SumModel::set_use_robust_jacobian()
+	{
+		// The models are created on the first add_multimaterial(), which
+		// forwards the flag to them; forward it here to any that exist already.
+		ElasticityAssembler::set_use_robust_jacobian();
+		for (const auto &assembler : assemblers_)
+			if (const auto elastic = std::dynamic_pointer_cast<ElasticityAssembler>(assembler))
+				elastic->set_use_robust_jacobian();
 	}
 
 	Eigen::Matrix<double, Eigen::Dynamic, 1, 0, 3, 1>
@@ -66,16 +79,17 @@ namespace polyfem::assembler
 		return gradient;
 	}
 
-	Eigen::MatrixXd
-	SumModel::assemble_hessian(const NonLinearAssemblerData &data) const
+	void SumModel::assemble_hessian(const NonLinearAssemblerData &data, LocalHessian &hessian) const
 	{
-		Eigen::MatrixXd hessian = assemblers_.front()->assemble_hessian(data);
+		assemblers_.front()->assemble_hessian(data, hessian);
+		LocalHessian contribution;
 		for (size_t i = 1; i < assemblers_.size(); ++i)
 		{
-			const auto assembler = assemblers_[i];
-			hessian += assembler->assemble_hessian(data);
+			assemblers_[i]->assemble_hessian(data, contribution);
+			hessian.visit([&](auto &H) {
+				contribution.visit([&](const auto &term) { H += term; });
+			});
 		}
-		return hessian;
 	}
 
 	double SumModel::compute_energy(const NonLinearAssemblerData &data) const
@@ -112,6 +126,37 @@ namespace polyfem::assembler
 		{
 			std::dynamic_pointer_cast<assembler::ElasticityNLAssembler>(assembler)->assign_stress_tensor(data, all_size, type, tmp, fun);
 			all += tmp;
+		}
+	}
+
+	void SumModel::compute_output_values(const OutputData &data,
+										 std::vector<NamedMatrix> *scalar, std::vector<NamedMatrix> *tensor) const
+	{
+		if (!scalar && !tensor)
+			return;
+		assert(!assemblers_.empty());
+		std::vector<NamedMatrix> scalar_part, tensor_part;
+		for (size_t i = 0; i < assemblers_.size(); ++i)
+		{
+			const auto material = std::dynamic_pointer_cast<ElasticityAssembler>(assemblers_[i]);
+			material->compute_output_values(data, scalar ? &scalar_part : nullptr, tensor ? &tensor_part : nullptr);
+			if (scalar)
+			{
+				if (i == 0)
+					*scalar = std::move(scalar_part);
+				else
+					for (size_t k = 0; k < scalar_part.size(); ++k)
+						(*scalar)[k].second += scalar_part[k].second;
+			}
+			if (tensor)
+			{
+				if (i == 0)
+					*tensor = std::move(tensor_part);
+				else
+					for (size_t k = 0; k < tensor_part.size(); ++k)
+						if (tensor_part[k].first != "F")
+							(*tensor)[k].second += tensor_part[k].second;
+			}
 		}
 	}
 

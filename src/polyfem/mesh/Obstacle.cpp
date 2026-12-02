@@ -23,12 +23,15 @@ namespace polyfem
 		{
 			dim_ = 0;
 			v_.resize(0, 0);
+			codim_v_.resize(0);
 			f_.resize(0, 0);
 			e_.resize(0, 0);
+			tets_.resize(0, 0);
 
 			in_f_.resize(0, 0);
 			in_e_.resize(0, 0);
 			in_v_.resize(0);
+			in_tets_.resize(0, 0);
 
 			displacements_.clear();
 
@@ -41,10 +44,30 @@ namespace polyfem
 			const Eigen::MatrixXd &vertices,
 			const Eigen::VectorXi &codim_vertices,
 			const Eigen::MatrixXi &codim_edges,
-			const Eigen::MatrixXi &faces)
+			const Eigen::MatrixXi &faces,
+			const Eigen::MatrixXi &tets)
 		{
 			if (vertices.size() == 0)
+			{
+				// Keep one (empty) entry per obstacle so that endings_ stays aligned
+				// with displacements_.
+				endings_.push_back(v_.rows());
 				return;
+			}
+
+			if (tets.size() && (tets.cols() == 3 || tets.cols() == 4))
+			{
+				const int tc = tets.cols();
+				tets_.conservativeResize(tets_.rows() + tets.rows(), tc);
+				tets_.bottomRows(tets.rows()) = tets.array() + v_.rows();
+
+				in_tets_.conservativeResize(in_tets_.rows() + tets.rows(), tc);
+				in_tets_.bottomRows(tets.rows()) = tets.array() + v_.rows();
+			}
+			else if (tets.size())
+			{
+				log_and_throw_error("Obstacle volumetric cells must be triangles (2D) or tetrahedra (3D)!");
+			}
 
 			if (dim_ == 0)
 				dim_ = vertices.cols();
@@ -99,16 +122,18 @@ namespace polyfem
 			const Eigen::MatrixXi &codim_edges,
 			const Eigen::MatrixXi &faces,
 			const json &displacement,
-			const io::ResourceIO &resources)
+			const io::ResourceIO &resources,
+			const Eigen::MatrixXi &tets)
 		{
-			append_mesh(vertices, codim_vertices, codim_edges, faces);
+			append_mesh(vertices, codim_vertices, codim_edges, faces, tets);
+
+			const int dim = dim_ > 0 ? dim_ : vertices.cols();
+			if (!displacement["value"].is_array() || displacement["value"].size() < dim)
+				log_and_throw_error("Obstacle displacement value must have one entry per dimension ({}), got {}.", dim, displacement["value"].dump());
 
 			displacements_.emplace_back();
-			for (size_t d = 0; d < dim_; ++d)
-			{
-				assert(displacement["value"].is_array());
+			for (size_t d = 0; d < dim; ++d)
 				displacements_.back().value[d].init(displacement["value"][d], resources);
-			}
 
 			if (displacement.contains("interpolation"))
 			{
@@ -127,12 +152,17 @@ namespace polyfem
 			const Eigen::VectorXi &codim_vertices,
 			const Eigen::MatrixXi &codim_edges,
 			const Eigen::MatrixXi &faces,
-			const int fps)
+			const int fps,
+			const Eigen::MatrixXi &tets)
 		{
 			if (vertices.size() == 0 || vertices[0].size() == 0)
 				return;
+			for (size_t i = 1; i < vertices.size(); ++i)
+				if (vertices[i].rows() != vertices[0].rows() || vertices[i].cols() != vertices[0].cols())
+					log_and_throw_error("Obstacle mesh sequence: frame {} has {}x{} vertices, the first frame has {}x{}.",
+										i, vertices[i].rows(), vertices[i].cols(), vertices[0].rows(), vertices[0].cols());
 
-			append_mesh(vertices[0], codim_vertices, codim_edges, faces);
+			append_mesh(vertices[0], codim_vertices, codim_edges, faces, tets);
 
 			std::array<std::vector<Eigen::MatrixXd>, 3> displacements_xyz;
 			for (size_t i = 0; i < vertices.size(); ++i)
@@ -149,6 +179,8 @@ namespace polyfem
 				displacements_.back().value[d].init(
 					[displacements, fps](double x, double y, double z, double t, int index) -> double {
 						const double frame = t * fps;
+						if (frame <= 0)
+							return displacements.front()(index);
 						const double interp = frame - floor(frame);
 						const int frame0 = (int)floor(frame);
 						const int frame1 = (int)ceil(frame);

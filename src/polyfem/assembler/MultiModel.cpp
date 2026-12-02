@@ -17,6 +17,12 @@ namespace polyfem::assembler
 		all_elastic_materials_.set_size(size);
 	}
 
+	void MultiModel::set_use_robust_jacobian()
+	{
+		ElasticityAssembler::set_use_robust_jacobian();
+		all_elastic_materials_.set_use_robust_jacobian();
+	}
+
 	void MultiModel::add_multimaterial(const int index, const json &params, const Units &units, const io::ResourceIO &resources)
 	{
 		assert(size() == 2 || size() == 3);
@@ -43,13 +49,12 @@ namespace polyfem::assembler
 		return assembler->assemble_gradient(data);
 	}
 
-	Eigen::MatrixXd
-	MultiModel::assemble_hessian(const NonLinearAssemblerData &data) const
+	void MultiModel::assemble_hessian(const NonLinearAssemblerData &data, LocalHessian &hessian) const
 	{
 		const int el_id = data.vals.element_id;
 		const std::string model = multi_material_models_[el_id];
 		const auto assembler = all_elastic_materials_.get_assembler(model);
-		return assembler->assemble_hessian(data);
+		assembler->assemble_hessian(data, hessian);
 	}
 
 	double MultiModel::compute_energy(const NonLinearAssemblerData &data) const
@@ -72,6 +77,13 @@ namespace polyfem::assembler
 		auto elasticity_assembler = dynamic_cast<ElasticityNLAssembler *>(assembler.get());
 		assert(elasticity_assembler && "Failed to cast assembler to ElasticityNLAssembler.");
 		elasticity_assembler->assign_stress_tensor(data, all_size, type, all, fun);
+	}
+
+	void MultiModel::compute_output_values(const OutputData &data,
+										   std::vector<NamedMatrix> *scalar, std::vector<NamedMatrix> *tensor) const
+	{
+		const auto assembler = all_elastic_materials_.get_assembler(multi_material_models_[data.el_id]);
+		assembler->compute_output_values(data, scalar, tensor);
 	}
 
 	std::map<std::string, Assembler::ParamFunc> MultiModel::parameters() const

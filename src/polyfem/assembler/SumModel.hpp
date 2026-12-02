@@ -15,7 +15,7 @@ namespace polyfem::assembler
 		// compute elastic energy
 		double compute_energy(const NonLinearAssemblerData &data) const override;
 		// necessary for mixing linear model with non-linear collision response
-		Eigen::MatrixXd assemble_hessian(const NonLinearAssemblerData &data) const override;
+		void assemble_hessian(const NonLinearAssemblerData &data, LocalHessian &hessian) const override;
 		// compute gradient of elastic energy, as assembler
 		Eigen::VectorXd assemble_gradient(const NonLinearAssemblerData &data) const override;
 
@@ -27,9 +27,13 @@ namespace polyfem::assembler
 		// initialize material parameter
 		void add_multimaterial(const int index, const json &params, const Units &units, const io::ResourceIO &resources) override;
 
+		void set_use_robust_jacobian() override;
+
 		std::string name() const override { return "MaterialSum"; }
 		bool allow_inversion() const override { return true; }
 		std::map<std::string, ParamFunc> parameters() const override;
+		void compute_output_values(const OutputData &data,
+								   std::vector<NamedMatrix> *scalar, std::vector<NamedMatrix> *tensor) const override;
 
 	protected:
 		void assign_stress_tensor(const OutputData &data,

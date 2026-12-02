@@ -89,6 +89,13 @@ namespace polyfem::varform
 
 	void FluidVarForm::init(const std::string &formulation, const Units &units, const json &args, const std::string &out_path)
 	{
+		for (const std::string field : {"pressure_boundary", "pressure_cavity"})
+		{
+			const json::json_pointer path("/boundary_conditions/" + field);
+			if (args.contains(path) && !args.at(path).empty())
+				log_and_throw_error("{} does not support boundary_conditions.{}.", formulation, field);
+		}
+
 		VarForm::init(formulation, units, args, out_path);
 		const bool is_time_dependent = args.contains("time") && !args["time"].is_null();
 		const json &discr_orders = args.at("space").at("discr_order");
@@ -221,7 +228,8 @@ namespace polyfem::varform
 			nullptr,
 			nullptr,
 			&boundary_.dirichlet_nodes,
-			&boundary_.dirichlet_nodes_position};
+			&boundary_.dirichlet_nodes_position,
+			space_.mesh_nodes.get()};
 	}
 
 	io::OutStatsData FluidVarForm::compute_errors(const Eigen::MatrixXd &solution)
@@ -361,7 +369,7 @@ namespace polyfem::varform
 		rhs_solver_params["Pardiso"]["mtype"] = -2;
 
 		rhs_assembler_ = std::make_shared<assembler::RhsAssembler>(
-			*primary_assembler_, *mesh_, nullptr, // no obstacle for the rhs assembler
+			*primary_assembler_, *mesh_, space_.mesh_nodes.get(), nullptr, // no obstacle for the rhs assembler
 			boundary_.dirichlet_nodes, boundary_.neumann_nodes,
 			boundary_.dirichlet_nodes_position, boundary_.neumann_nodes_position,
 			space_.n_bases, mesh_->dimension(), space_.basis_list(), space_.geometry_basis_list(), mass_ass_vals_cache_, *problem, resources_,
@@ -412,7 +420,6 @@ namespace polyfem::varform
 			boundary_);
 
 		problem->update_nodes(space_.space_in_node_to_node);
-		mesh.update_nodes(space_.space_in_node_to_node);
 
 		const auto &current_bases = space_.geometry_basis_list();
 		if (args["space"]["advanced"]["count_flipped_els"])
@@ -483,21 +490,26 @@ namespace polyfem::varform
 		}
 
 		boundary_.clear_boundary_conditions();
-		for (const auto &lb : all_boundary)
-			boundary_.local_boundary.emplace_back(lb);
-		pressure_boundary_.clear_boundary_conditions();
-
 		problem->setup_bc(
-			mesh, space_.n_bases,
-			space_.basis_list(), space_.geometry_basis_list(), pressure_space_.basis_list(),
-			boundary_.local_boundary,
-			boundary_.boundary_nodes,
-			boundary_.local_neumann_boundary,
-			boundary_.local_pressure_boundary,
-			boundary_.local_pressure_cavity,
-			pressure_boundary_.boundary_nodes,
-			boundary_.dirichlet_nodes, boundary_.neumann_nodes);
-		pressure_boundary_.normalize_boundary_nodes();
+			mesh, assembler::BoundaryKind::Dirichlet, velocity_space_id_,
+			space_.basis_list(), boundary_.total_local_boundary,
+			boundary_.local_boundary, boundary_.boundary_nodes, mesh.dimension());
+		problem->setup_bc(
+			mesh, assembler::BoundaryKind::Neumann, velocity_space_id_,
+			boundary_.total_local_boundary, boundary_.local_neumann_boundary);
+
+		problem->setup_nodal_bc(
+			space_.mesh_nodes.get(), assembler::BoundaryKind::Dirichlet, velocity_space_id_, space_.n_bases, boundary_.dirichlet_nodes);
+		problem->setup_nodal_bc(
+			space_.mesh_nodes.get(), assembler::BoundaryKind::Neumann, velocity_space_id_, space_.n_bases, boundary_.neumann_nodes);
+
+		for (const int n_id : boundary_.dirichlet_nodes)
+		{
+			const int tag = space_.node_tag(n_id);
+			for (int d = 0; d < mesh.dimension(); ++d)
+				if (problem->is_nodal_dimension_dirichlet(n_id, tag, d, velocity_space_id_))
+					boundary_.boundary_nodes.push_back(n_id * mesh.dimension() + d);
+		}
 
 		rebuild_node_positions(space_.basis_list(), boundary_.dirichlet_nodes, boundary_.dirichlet_nodes_position);
 		rebuild_node_positions(space_.basis_list(), boundary_.neumann_nodes, boundary_.neumann_nodes_position);
@@ -702,6 +714,17 @@ namespace polyfem::varform
 			logger().error("Solver error: {}", error);
 		else
 			logger().debug("Solver error: {}", error);
+	}
+
+	io::OutputFieldFunction FluidVarForm::snapshot_output_fields(
+		const Eigen::MatrixXd &solution, const io::OutGeometryData::ExportOptions &opts,
+		const io::OutputSpace &, double, double) const
+	{
+		auto saved_solution = std::make_shared<Eigen::MatrixXd>(solution);
+		return [this, saved_solution, fields = opts.fields](const io::OutputSample &sample) {
+			return output_fields(sample, *saved_solution,
+								 {sample.requested_fields.empty() ? fields : sample.requested_fields});
+		};
 	}
 
 	std::vector<io::OutputField> FluidVarForm::output_fields(

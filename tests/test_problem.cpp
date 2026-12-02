@@ -1,4 +1,5 @@
 ////////////////////////////////////////////////////////////////////////////////
+#include <polyfem/mesh/MeshNodes.hpp>
 #include <polyfem/assembler/Problem.hpp>
 #include <polyfem/assembler/GenericProblem.hpp>
 #include <polyfem/assembler/Laplacian.hpp>
@@ -7,11 +8,14 @@
 #include <polyfem/assembler/HookeLinearElasticity.hpp>
 #include <polyfem/assembler/SaintVenantElasticity.hpp>
 #include <polyfem/assembler/NeoHookeanElasticity.hpp>
+#include <polyfem/basis/LagrangeBasis2d.hpp>
 
 #include <polyfem/problem/ProblemFactory.hpp>
 #include <polyfem/Common.hpp>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -95,6 +99,151 @@ json get_params()
 		{"k", k},
 		{"lambda", lambda},
 		{"mu", mu}};
+}
+
+TEST_CASE("generic rhs time dependence classification", "[problem][constant_inputs]")
+{
+	GenericTensorProblem tensor("tensor");
+	CHECK_FALSE(tensor.is_rhs_time_dependent());
+	tensor.set_parameters({{"is_time_dependent", true}, {"rhs", {1, 2}}}, test_resources());
+	CHECK_FALSE(tensor.is_constant_in_time());
+	CHECK_FALSE(tensor.is_rhs_time_dependent());
+	tensor.set_parameters({{"rhs", {"t", 2}}}, test_resources());
+	CHECK(tensor.is_rhs_time_dependent());
+	tensor.set_parameters({{"rhs", {"x", "y"}}}, test_resources());
+	CHECK_FALSE(tensor.is_rhs_time_dependent());
+	tensor.set_parameters({{"rhs", {3, 4}}}, test_resources());
+	CHECK_FALSE(tensor.is_rhs_time_dependent());
+	tensor.clear();
+	tensor.set_parameters({{"rhs", json::array({{{"fe_space", 0}, {"value", {1, 2}}},
+												{{"fe_space", 1}, {"value", {"x+t", 2}}}})}},
+						  test_resources());
+	CHECK_FALSE(tensor.is_rhs_time_dependent(0));
+	CHECK(tensor.is_rhs_time_dependent(1));
+	tensor.clear();
+	tensor.set_parameters({{"rhs", json::array({{{"id", 5}, {"fe_space", 0}, {"value", {1, 2}}},
+												{{"id", 8}, {"fe_space", 1}, {"value", {"t", 2}}}})}},
+						  test_resources());
+	CHECK_FALSE(tensor.is_rhs_time_dependent(0));
+	CHECK(tensor.is_rhs_time_dependent(1));
+	CHECK_FALSE(tensor.is_rhs_time_dependent(2)); // No load in this FE space.
+	CHECK(tensor.is_rhs_time_dependent());
+
+	GenericScalarProblem scalar("scalar");
+	CHECK_FALSE(scalar.is_rhs_time_dependent());
+	scalar.set_parameters({{"is_time_dependent", true}, {"rhs", 3}}, test_resources());
+	CHECK_FALSE(scalar.is_constant_in_time());
+	CHECK_FALSE(scalar.is_rhs_time_dependent());
+	scalar.set_parameters({{"rhs", "x+y"}}, test_resources());
+	CHECK_FALSE(scalar.is_rhs_time_dependent());
+	scalar.set_parameters({{"rhs", "t"}}, test_resources());
+	CHECK(scalar.is_rhs_time_dependent());
+	scalar.clear();
+	scalar.set_parameters({{"rhs", json::array({{{"id", 5}, {"fe_space", 0}, {"value", 3}},
+												{{"id", 8}, {"fe_space", 1}, {"value", "x+t"}}})}},
+						  test_resources());
+	CHECK_FALSE(scalar.is_rhs_time_dependent(0));
+	CHECK(scalar.is_rhs_time_dependent(1));
+	CHECK_FALSE(scalar.is_rhs_time_dependent(2));
+	CHECK(scalar.is_rhs_time_dependent());
+}
+
+TEST_CASE("boundary setup separates loads and constrained finite element spaces", "[problem][boundary]")
+{
+	const auto mesh = tagged_triangle_mesh();
+	std::vector<ElementBases> bases;
+	std::vector<LocalBoundary> all_boundary;
+	std::map<int, InterfaceData> interfaces;
+	std::shared_ptr<MeshNodes> mesh_nodes;
+	const int n_bases = LagrangeBasis2d::build_bases(
+		dynamic_cast<const Mesh2D &>(*mesh), "Laplacian", -1, -1, 2,
+		false, false, false, false, false, bases, all_boundary, interfaces, mesh_nodes);
+	REQUIRE(n_bases == 6);
+	REQUIRE(all_boundary.size() == 1);
+	REQUIRE(all_boundary.front().size() == 3);
+
+	GenericTensorProblemAccess problem("GenericTensor");
+	problem.set_parameters(
+		{{"dirichlet_boundary", {{{"id", 1}, {"fe_space", 7}, {"value", {0, 0}}, {"dimension", {true, false}}, {"interpolation", json::array()}}, {{"id", 1}, {"fe_space", 8}, {"value", 0}, {"interpolation", json::array()}}, {{"id", 3}, {"fe_space", 8}, {"value", 0}, {"interpolation", json::array()}}}},
+		 {"neumann_boundary", {{{"id", 2}, {"fe_space", 7}, {"value", {1, 2}}, {"interpolation", json::array()}}}},
+		 {"pressure_boundary", {{{"id", 3}, {"value", 1}}}},
+		 {"pressure_cavity", {{{"id", 2}, {"value", 1}}, {{"id", 3}, {"value", 1}}}}},
+		test_resources());
+	std::vector<LocalBoundary> selected;
+	std::vector<int> nodes;
+	problem.setup_bc(*mesh, BoundaryKind::Dirichlet, 7, bases, all_boundary, selected, nodes, 2);
+	REQUIRE(selected.size() == 1);
+	CHECK(mesh->get_boundary_id(selected.front().global_primitive_id(0)) == 1);
+	REQUIRE(nodes.size() == 3);
+	for (const int node : nodes)
+		CHECK(node % 2 == 0);
+	problem.setup_bc(*mesh, BoundaryKind::Dirichlet, 9, bases, all_boundary, selected, nodes, 2);
+	CHECK(selected.empty());
+	CHECK(nodes.empty());
+
+	problem.setup_bc(*mesh, BoundaryKind::Neumann, 7, bases, all_boundary, selected, nodes, 2);
+	REQUIRE(selected.size() == 1);
+	REQUIRE(selected.front().size() == 1);
+	CHECK(mesh->get_boundary_id(selected.front().global_primitive_id(0)) == 2);
+	CHECK(nodes.empty());
+	problem.setup_bc(*mesh, BoundaryKind::NormalAlignedNeumann, 7, all_boundary, selected);
+	REQUIRE(selected.size() == 1);
+	REQUIRE(selected.front().size() == 1);
+	CHECK(mesh->get_boundary_id(selected.front().global_primitive_id(0)) == 3);
+	CHECK(nodes.empty());
+
+	std::unordered_map<int, std::vector<LocalBoundary>> cavities;
+	problem.setup_bc(*mesh, BoundaryKind::PressureCavity, 7, all_boundary, cavities);
+	REQUIRE(cavities.size() == 2);
+	REQUIRE(cavities.count(2) == 1);
+	REQUIRE(cavities.at(2).size() == 1);
+	CHECK(cavities.at(2).front().size() == 1);
+	REQUIRE(cavities.count(3) == 1);
+	REQUIRE(cavities.at(3).size() == 1);
+	CHECK(mesh->get_boundary_id(cavities.at(3).front().global_primitive_id(0)) == 3);
+
+	// The scalar pressure field uses ordinary Dirichlet BCs on its own FE space.
+	// Two quadratic edges share one node, giving five unique scalar DOFs.
+	problem.setup_bc(*mesh, BoundaryKind::Dirichlet, 8, bases, all_boundary, selected, nodes, 1);
+	REQUIRE(selected.size() == 1);
+	CHECK(selected.front().size() == 2);
+	REQUIRE(nodes.size() == 5);
+	CHECK(std::is_sorted(nodes.begin(), nodes.end()));
+	CHECK(std::adjacent_find(nodes.begin(), nodes.end()) == nodes.end());
+	CHECK(nodes.front() >= 0);
+	CHECK(nodes.back() < n_bases);
+	CHECK(all_boundary.front().size() == 3);
+}
+
+namespace
+{
+	// Mesh nodes with node n on vertex n, finalized: their tags are the
+	// node ids of the mesh.
+	std::unique_ptr<mesh::MeshNodes> vertex_nodes(const mesh::Mesh &mesh)
+	{
+		auto nodes = std::make_unique<mesh::MeshNodes>(mesh, false, true, 0, 0);
+		for (int v = 0; v < mesh.n_vertices(); ++v)
+			nodes->node_id_from_vertex(v);
+		nodes->finalize();
+		return nodes;
+	}
+} // namespace
+
+TEST_CASE("nodal boundary setup gives Dirichlet conditions precedence", "[problem][boundary]")
+{
+	const auto mesh = tagged_triangle_mesh();
+	GenericTensorProblemAccess problem("GenericTensor");
+	problem.set_parameters(
+		{{"dirichlet_boundary", {{{"id", 1}, {"fe_space", 7}, {"value", {0, 0}}, {"interpolation", json::array()}}}},
+		 {"nodal_neumann_boundary", {{{"id", 1}, {"fe_space", 7}, {"value", {1, 2}}, {"interpolation", json::array()}}, {{"id", 2}, {"fe_space", 7}, {"value", {1, 2}}, {"interpolation", json::array()}}}}},
+		test_resources());
+	std::vector<int> nodes;
+	problem.setup_nodal_bc(vertex_nodes(*mesh).get(), BoundaryKind::Dirichlet, 7, 3, nodes);
+	CHECK(nodes == std::vector<int>{0});
+	problem.setup_nodal_bc(vertex_nodes(*mesh).get(), BoundaryKind::Neumann, 7, 3, nodes);
+	CHECK(nodes == std::vector<int>{1});
+	problem.setup_nodal_bc(vertex_nodes(*mesh).get(), BoundaryKind::Neumann, 8, 3, nodes);
+	CHECK(nodes.empty());
 }
 
 TEST_CASE("generic tensor problem selects finite element space data", "[problem]")
@@ -193,12 +342,12 @@ TEST_CASE("generic tensor problem evaluates explicit nodal neumann data by finit
 	CHECK_FALSE(problem.is_nodal_neumann_boundary(tagged_node, mesh->get_node_id(tagged_node), 1));
 
 	Eigen::MatrixXd values, normal;
-	problem.neumann_nodal_value(*mesh, tagged_node, mesh->point(tagged_node), normal, 0, values, 0);
+	problem.neumann_nodal_value(*mesh, tagged_node, mesh->get_node_id(tagged_node), mesh->point(tagged_node), normal, 0, values, 0);
 	REQUIRE(values.rows() == 1);
 	REQUIRE(values.cols() == 2);
 	CHECK(values.row(0).isApprox(Eigen::RowVector2d(4, 5)));
 
-	problem.neumann_nodal_value(*mesh, 2, mesh->point(2), normal, 0, values, 1);
+	problem.neumann_nodal_value(*mesh, 2, mesh->get_node_id(2), mesh->point(2), normal, 0, values, 1);
 	REQUIRE(values.rows() == 1);
 	REQUIRE(values.cols() == 2);
 	CHECK(values.row(0).isApprox(Eigen::RowVector2d(7, 11)));
@@ -225,12 +374,12 @@ TEST_CASE("generic tensor problem evaluates nodal neumann matrix data", "[proble
 	CHECK(problem.is_nodal_neumann_boundary(1, mesh->get_node_id(1), 0));
 
 	Eigen::MatrixXd values, normal;
-	problem.neumann_nodal_value(*mesh, 1, mesh->point(1), normal, 0, values, 0);
+	problem.neumann_nodal_value(*mesh, 1, mesh->get_node_id(1), mesh->point(1), normal, 0, values, 0);
 	REQUIRE(values.rows() == 1);
 	REQUIRE(values.cols() == 2);
 	CHECK(values.row(0).isApprox(Eigen::RowVector2d(12, 13)));
 
-	problem.neumann_nodal_value(*mesh, 2, mesh->point(2), normal, 0, values, 0);
+	problem.neumann_nodal_value(*mesh, 2, mesh->get_node_id(2), mesh->point(2), normal, 0, values, 0);
 	REQUIRE(values.rows() == 1);
 	REQUIRE(values.cols() == 2);
 	CHECK(values.row(0).isApprox(Eigen::RowVector2d(14, 15)));
@@ -383,7 +532,7 @@ TEST_CASE("generic tensor problem updates nodal dirichlet matrix data", "[proble
 	CHECK(problem.is_nodal_dimension_dirichlet(1, mesh->get_node_id(1), 0, 0));
 
 	Eigen::MatrixXd values;
-	problem.dirichlet_nodal_value(*mesh, 1, mesh->point(1), 0, values, 0);
+	problem.dirichlet_nodal_value(*mesh, 1, mesh->get_node_id(1), mesh->point(1), 0, values, 0);
 	REQUIRE(values.rows() == 1);
 	REQUIRE(values.cols() == 2);
 	CHECK(values.row(0).isApprox(Eigen::RowVector2d(12, 13)));
@@ -391,7 +540,7 @@ TEST_CASE("generic tensor problem updates nodal dirichlet matrix data", "[proble
 	Eigen::VectorXi node_map(3);
 	node_map << 0, 2, 1;
 	problem.update_nodes(node_map);
-	problem.dirichlet_nodal_value(*mesh, 2, mesh->point(2), 0, values, 0);
+	problem.dirichlet_nodal_value(*mesh, 2, mesh->get_node_id(2), mesh->point(2), 0, values, 0);
 	CHECK(values.row(0).isApprox(Eigen::RowVector2d(12, 13)));
 
 	Eigen::VectorXi node_ids(1);
@@ -399,14 +548,14 @@ TEST_CASE("generic tensor problem updates nodal dirichlet matrix data", "[proble
 	Eigen::MatrixXd updated(1, 2);
 	updated << 21, 22;
 	problem.update_dirichlet_nodes(node_map, node_ids, updated);
-	problem.dirichlet_nodal_value(*mesh, 2, mesh->point(2), 0, values, 0);
+	problem.dirichlet_nodal_value(*mesh, 2, mesh->get_node_id(2), mesh->point(2), 0, values, 0);
 	CHECK(values.row(0).isApprox(Eigen::RowVector2d(21, 22)));
 
 	// Second update_nodes call is intentionally a no-op after the first remapping.
 	Eigen::VectorXi second_map(3);
 	second_map << 2, 1, 0;
 	problem.update_nodes(second_map);
-	problem.dirichlet_nodal_value(*mesh, 2, mesh->point(2), 0, values, 0);
+	problem.dirichlet_nodal_value(*mesh, 2, mesh->get_node_id(2), mesh->point(2), 0, values, 0);
 	CHECK(values.row(0).isApprox(Eigen::RowVector2d(21, 22)));
 
 	std::filesystem::remove(nodal_dirichlet_path);
@@ -463,12 +612,12 @@ TEST_CASE("generic scalar problem selects finite element space nodal data", "[pr
 	CHECK_FALSE(problem.is_nodal_neumann_boundary(tagged_node, mesh->get_node_id(tagged_node), 1));
 
 	Eigen::MatrixXd normal;
-	problem.neumann_nodal_value(*mesh, tagged_node, mesh->point(tagged_node), normal, 0, values, 0);
+	problem.neumann_nodal_value(*mesh, tagged_node, mesh->get_node_id(tagged_node), mesh->point(tagged_node), normal, 0, values, 0);
 	REQUIRE(values.rows() == 1);
 	REQUIRE(values.cols() == 1);
 	CHECK(values(0) == 3);
 
-	problem.neumann_nodal_value(*mesh, 2, mesh->point(2), normal, 0, values, 1);
+	problem.neumann_nodal_value(*mesh, 2, mesh->get_node_id(2), mesh->point(2), normal, 0, values, 1);
 	REQUIRE(values.rows() == 1);
 	REQUIRE(values.cols() == 1);
 	CHECK(values(0) == 9);
@@ -527,17 +676,56 @@ TEST_CASE("generic scalar problem evaluates nodal neumann matrix data", "[proble
 	CHECK(problem.is_nodal_neumann_boundary(1, mesh->get_node_id(1), 0));
 
 	Eigen::MatrixXd values, normal;
-	problem.neumann_nodal_value(*mesh, 1, mesh->point(1), normal, 0, values, 0);
+	problem.neumann_nodal_value(*mesh, 1, mesh->get_node_id(1), mesh->point(1), normal, 0, values, 0);
 	REQUIRE(values.rows() == 1);
 	REQUIRE(values.cols() == 1);
 	CHECK(values(0) == 12);
 
-	problem.neumann_nodal_value(*mesh, 2, mesh->point(2), normal, 0, values, 0);
+	problem.neumann_nodal_value(*mesh, 2, mesh->get_node_id(2), mesh->point(2), normal, 0, values, 0);
 	REQUIRE(values.rows() == 1);
 	REQUIRE(values.cols() == 1);
 	CHECK(values(0) == 14);
 
 	std::filesystem::remove(nodal_neumann_path);
+}
+
+TEST_CASE("static exact problems are independent of time", "[problem]")
+{
+	const auto name = GENERATE("Franke", "FrankeOld", "ElasticExact");
+	const int dimension = GENERATE(2, 3);
+	const double time = GENERATE(0.0, 0.37, 2.0);
+	CAPTURE(name, dimension, time);
+
+	Eigen::MatrixXd pts(3, dimension);
+	pts.col(0) << 0.2, 0.5, 0.8;
+	pts.col(1) << 0.3, 0.6, 0.4;
+	if (dimension == 3)
+		pts.col(2) << 0.4, 0.7, 0.2;
+
+	const auto problem = ProblemFactory::factory().get_problem(name);
+	std::unique_ptr<Assembler> assembler;
+	if (problem->is_scalar())
+		assembler = std::make_unique<Laplacian>();
+	else
+		assembler = std::make_unique<LinearElasticity>();
+	assembler->set_size(dimension);
+	assembler->add_multimaterial(0, get_params(), Units(), test_resources());
+
+	Eigen::MatrixXd expected, actual;
+	problem->exact(pts, 1, expected);
+	REQUIRE(expected.norm() > 0);
+	problem->exact(pts, time, actual);
+	CHECK(actual.isApprox(expected, 1e-12));
+
+	problem->exact_grad(pts, 1, expected);
+	REQUIRE(expected.norm() > 0);
+	problem->exact_grad(pts, time, actual);
+	CHECK(actual.isApprox(expected, 1e-12));
+
+	problem->rhs(*assembler, pts, 1, expected);
+	REQUIRE(expected.norm() > 0);
+	problem->rhs(*assembler, pts, time, actual);
+	CHECK(actual.isApprox(expected, 1e-12));
 }
 
 TEST_CASE("franke 2d", "[problem]")
