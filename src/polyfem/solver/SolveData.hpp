@@ -78,6 +78,8 @@ namespace polyfem::solver
 			const unsigned conservative_max_iter,
 			/// solver/advanced/bernstein_validity: AMIPS replaced by its Jensen bound (BernsteinValidityForm) if enabled
 			const json &bernstein_validity,
+			/// space/advanced/mixed_order_input_nodes: the validity form accepts mixed element orders
+			const bool mixed_order_input_nodes,
 
 			// Body form
 			const int n_pressure_bases,

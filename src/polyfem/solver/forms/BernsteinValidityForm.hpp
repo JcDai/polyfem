@@ -72,6 +72,9 @@ namespace polyfem::solver
 			bool mean_element_weight = true;
 			/// Constraint statistics, step-blocking analysis and CSV dumps (see set_constraint_info).
 			bool diagnostics = false;
+			/// Accept elements of different orders by writing the lower-order ones in the
+			/// highest order's local basis (space/advanced/mixed_order_input_nodes).
+			bool mixed_orders = false;
 		};
 
 		BernsteinValidityForm(const int n_bases,
@@ -162,8 +165,16 @@ namespace polyfem::solver
 		};
 
 		const int n_bases_;
-		std::vector<basis::ElementBases> &bases_;
+		std::vector<basis::ElementBases> &bases_; ///< the FE space's bases (the final static check uses these)
 		const std::vector<basis::ElementBases> &geom_bases_;
+		/// With mixed element orders: every element's bases written in the highest order's
+		/// local basis (a lower-order basis is exactly a combination of those), each local
+		/// basis carrying the combined dofs. Empty when every element has the same order.
+		std::vector<basis::ElementBases> elevated_bases_;
+		/// The per-element bases the form works with: all with the same local functions.
+		const std::vector<basis::ElementBases> &lbases() const { return elevated_bases_.empty() ? bases_ : elevated_bases_; }
+		/// Fill elevated_bases_ if the elements do not all have the same order.
+		void elevate_lower_order_elements();
 		const assembler::Assembler &assembler_;
 		const bool is_volume_;
 		const int dim_;

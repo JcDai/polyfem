@@ -1032,7 +1032,8 @@
             "h1_formula",
             "count_flipped_els",
             "count_flipped_els_continuous",
-            "use_particle_advection"
+            "use_particle_advection",
+            "mixed_order_input_nodes"
         ],
         "doc": "Advanced settings for the FE space."
     },
@@ -1129,6 +1130,12 @@
         "default": false,
         "type": "bool",
         "doc": "Use particle advection in splitting method for solving NS equation."
+    },
+    {
+        "pointer": "/space/advanced/mixed_order_input_nodes",
+        "default": false,
+        "type": "bool",
+        "doc": "With per-element orders (space/discr_order read from a file), map the nodes of the input mesh onto the FE space. The high-order input nodes of a lower-order element have no FE node and are eliminated: their values follow from the element's basis. Constraints given per input node are remapped to the FE nodes (an error if a nonzero entry falls on an eliminated node), a hard constraint's precomputed projection is left out when it refers to eliminated nodes, a solution saved with reorder_nodes has one row per input node (eliminated nodes are evaluated), and the Bernstein validity form writes the lower-order elements in the highest order's basis. With Bernstein bases the orders must be 1 and one higher order. When false, mixed orders work as before: no input-node mapping."
     },
     {
         "pointer": "/time",

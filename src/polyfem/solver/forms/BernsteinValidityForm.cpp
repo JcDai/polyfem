@@ -155,13 +155,16 @@ namespace polyfem::solver
 		if (bases_.empty())
 			log_and_throw_error("Bernstein validity form: no elements");
 
-		n_local_ = bases_[0].bases.size();
+		if (params_.mixed_orders)
+			elevate_lower_order_elements();
+		n_local_ = lbases()[0].bases.size();
 		for (size_t e = 0; e < bases_.size(); ++e)
 		{
-			order_ = std::max(order_, bases_[e].bases.front().order());
+			order_ = std::max(order_, lbases()[e].bases.front().order());
 			order_ = std::max(order_, geom_bases_[e].bases.front().order());
-			if ((int)bases_[e].bases.size() != n_local_)
-				log_and_throw_error("Bernstein validity form: elements must all have the same number of bases");
+			if ((int)lbases()[e].bases.size() != n_local_)
+				log_and_throw_error("Bernstein validity form: elements must all have the same number of bases "
+									"(mixed element orders need space/advanced/mixed_order_input_nodes)");
 		}
 		if (order_ < 1)
 			log_and_throw_error("Bernstein validity form: invalid order {}", order_);
@@ -194,7 +197,7 @@ namespace polyfem::solver
 			Eigen::MatrixXd vals(nq_coef, n_local_ * dim_), g;
 			for (int j = 0; j < n_local_; ++j)
 			{
-				bases_[0].bases[j].eval_grad(P_jac, g);
+				lbases()[0].bases[j].eval_grad(P_jac, g);
 				for (int m = 0; m < nq_coef; ++m)
 					for (int d = 0; d < dim_; ++d)
 						vals(m, j * dim_ + d) = g(m, d);
@@ -206,7 +209,7 @@ namespace polyfem::solver
 			for (size_t e = 0; e < bases_.size(); ++e)
 				for (int j = 0; j < n_local_; ++j)
 				{
-					bases_[e].bases[j].eval_grad(P_lat, g);
+					lbases()[e].bases[j].eval_grad(P_lat, g);
 					for (int m = 0; m < g.rows(); ++m)
 						if ((g.row(m) - G_lat.block(m, j * dim_, 1, dim_)).norm() > 1e-9 * (1 + g.row(m).norm()))
 							log_and_throw_error("Bernstein validity form: basis {} of element {} is not a polynomial of degree {} matching element 0's", j, e, order_);
@@ -363,7 +366,7 @@ namespace polyfem::solver
 			Eigen::MatrixXd val;
 			for (int e = start; e < end; ++e)
 			{
-				const auto &bs = bases_[e].bases;
+				const auto &bs = lbases()[e].bases;
 				is_corner[e].assign(bs.size(), false);
 				on_facets[e].assign(bs.size(), 0);
 				for (size_t j = 0; j < bs.size(); ++j)
@@ -403,7 +406,7 @@ namespace polyfem::solver
 			Eigen::MatrixXi counts = Eigen::MatrixXi::Zero(elements_.size(), 2);
 			for (size_t e = 0; e < elements_.size(); ++e)
 			{
-				const auto &bs = bases_[e].bases;
+				const auto &bs = lbases()[e].bases;
 				for (size_t j = 0; j < bs.size(); ++j)
 				{
 					bool f = !bs[j].global().empty();
@@ -517,7 +520,7 @@ namespace polyfem::solver
 			const Eigen::MatrixXd U = local_displacement(e, x);
 			for (int j = 0; j < n_local_; ++j)
 			{
-				bases_[e].bases[j].eval_basis(P, val);
+				lbases()[e].bases[j].eval_basis(P, val);
 				pos.noalias() += val * U.row(j);
 			}
 			out << e << "," << element_min_coefficient(e, U) << "," << elements_[e].volume / mean_volume_ << "," << P.rows() << ",";
@@ -658,9 +661,85 @@ namespace polyfem::solver
 			log_and_throw_error("Bernstein validity form: element {} has rest volume {}", e, vol);
 	}
 
+	void BernsteinValidityForm::elevate_lower_order_elements()
+	{
+		elevated_bases_.clear();
+		int p_min = std::numeric_limits<int>::max(), p_max = 0, ref = -1;
+		for (size_t e = 0; e < bases_.size(); ++e)
+		{
+			const int p = bases_[e].bases.front().order();
+			p_min = std::min(p_min, p);
+			if (p > p_max)
+			{
+				p_max = p;
+				ref = e;
+			}
+		}
+		if (p_min == p_max)
+			return;
+
+		// Element ref's local bases B_k and their values at the order-p_max lattice:
+		// a lower-order basis phi_i is the polynomial sum_k C(k, i) B_k, with
+		// V C = Phi at the lattice points (V(m, k) = B_k(P_m), Phi(m, i) = phi_i(P_m)).
+		// For Lagrange V is the identity; for Bernstein with phi linear, C holds
+		// phi's values at the lattice points (linear precision).
+		const auto &rb = bases_[ref].bases;
+		const Eigen::MatrixXd P = utils::SimplexBernstein(dim_, p_max).lattice().rightCols(dim_);
+		if (P.rows() != int(rb.size()))
+			log_and_throw_error("Bernstein validity form: element {} of order {} has {} bases, expected {}", ref, p_max, rb.size(), P.rows());
+		Eigen::MatrixXd V(P.rows(), rb.size()), val;
+		for (size_t k = 0; k < rb.size(); ++k)
+		{
+			rb[k].eval_basis(P, val);
+			V.col(k) = val;
+		}
+		const Eigen::PartialPivLU<Eigen::MatrixXd> lu(V);
+
+		elevated_bases_ = bases_;
+		int n_elevated = 0;
+		for (size_t e = 0; e < bases_.size(); ++e)
+		{
+			const auto &bs = bases_[e].bases;
+			if (bs.front().order() == p_max)
+				continue;
+			Eigen::MatrixXd Phi(P.rows(), bs.size());
+			for (size_t i = 0; i < bs.size(); ++i)
+			{
+				bs[i].eval_basis(P, val);
+				Phi.col(i) = val;
+			}
+			const Eigen::MatrixXd C = lu.solve(Phi);
+			if ((V * C - Phi).norm() > 1e-9 * (1 + Phi.norm()))
+				log_and_throw_error("Bernstein validity form: element {} (order {}) is not a combination of the order-{} bases", e, bs.front().order(), p_max);
+
+			std::vector<basis::Basis> nb(rb.begin(), rb.end());
+			for (size_t k = 0; k < nb.size(); ++k)
+			{
+				auto &glob = nb[k].global();
+				glob.clear();
+				for (size_t i = 0; i < bs.size(); ++i)
+				{
+					if (std::abs(C(k, i)) < 1e-12)
+						continue;
+					for (const auto &g : bs[i].global())
+					{
+						auto it = std::find_if(glob.begin(), glob.end(), [&](const auto &h) { return h.index == g.index; });
+						if (it == glob.end())
+							glob.emplace_back(g.index, g.node, C(k, i) * g.val);
+						else
+							it->val += C(k, i) * g.val;
+					}
+				}
+			}
+			elevated_bases_[e].bases = std::move(nb);
+			++n_elevated;
+		}
+		logger().info("Bernstein validity form: mixed orders {}..{}; {} elements written in the order-{} local basis", p_min, p_max, n_elevated, p_max);
+	}
+
 	Eigen::MatrixXd BernsteinValidityForm::local_displacement(const int e, const Eigen::VectorXd &x) const
 	{
-		const auto &bs = bases_[e];
+		const auto &bs = lbases()[e];
 		Eigen::MatrixXd U = Eigen::MatrixXd::Zero(bs.bases.size(), dim_);
 		for (size_t i = 0; i < bs.bases.size(); ++i)
 			for (const auto &g : bs.bases[i].global())
@@ -1076,7 +1155,7 @@ namespace polyfem::solver
 					local.setConstant(std::nan(""));
 					continue;
 				}
-				const auto &bs = bases_[e].bases;
+				const auto &bs = lbases()[e].bases;
 				for (size_t j = 0; j < bs.size(); ++j)
 					for (const auto &gl : bs[j].global())
 						local.segment(gl.index * dim_, dim_) += gl.val * g.segment(j * dim_, dim_);
@@ -1095,7 +1174,7 @@ namespace polyfem::solver
 		element_nodes_.assign(n_el, {});
 		for (int e = 0; e < n_el; ++e)
 			for (int j = 0; j < n_local_; ++j)
-				for (const auto &g : bases_[e].bases[j].global())
+				for (const auto &g : lbases()[e].bases[j].global())
 					element_nodes_[e].push_back({j, int(g.index), g.val});
 
 		// row nodes of each node's columns
@@ -1242,7 +1321,7 @@ namespace polyfem::solver
 				const double E = element_energy(e, local_displacement(e, x), nullptr, &H);
 				if (!std::isfinite(E) || H.isZero(0))
 					continue;
-				const auto &bs = bases_[e].bases;
+				const auto &bs = lbases()[e].bases;
 				for (size_t j = 0; j < bs.size(); ++j)
 					for (const auto &gj : bs[j].global())
 						for (size_t k = 0; k < bs.size(); ++k)
@@ -1427,8 +1506,15 @@ namespace polyfem::solver
 					test.push_back(e);
 					break;
 				}
+		// two lower-order elements written in the higher-order basis, if any
+		for (size_t e = 0, k = 0; e < elements_.size() && k < 2 && !elevated_bases_.empty(); ++e)
+			if (bases_[e].bases.size() != elevated_bases_[e].bases.size())
+			{
+				test.push_back(e);
+				++k;
+			}
 		for (const int e : test)
-			logger().info("self-test: element {} min b/J0 {:g}, {} leaves", e, element_min_coefficient(e, local_displacement(e, x)), elements_[e].leaves.size());
+			logger().info("self-test: element {} (order {}) min b/J0 {:g}, {} leaves", e, bases_[e].bases.front().order(), element_min_coefficient(e, local_displacement(e, x)), elements_[e].leaves.size());
 
 		const bool proj = params_.project_hessian;
 		params_.project_hessian = false;
@@ -1472,7 +1558,7 @@ namespace polyfem::solver
 					Eigen::MatrixXd g;
 					for (int j = 0; j < n; ++j)
 					{
-						bases_[e].bases[j].eval_grad(P, g);
+						lbases()[e].bases[j].eval_grad(P, g);
 						Jp.noalias() += U.row(j).transpose() * g.row(0);
 					}
 					const double dJ = Jp.determinant();
@@ -1566,7 +1652,7 @@ namespace polyfem::solver
 							Eigen::MatrixXd Jk = W[k], g;
 							for (int j = 0; j < n; ++j)
 							{
-								bases_[e].bases[j].eval_grad(P.row(k), g);
+								lbases()[e].bases[j].eval_grad(P.row(k), g);
 								Jk.noalias() += U.row(j).transpose() * g.row(0);
 							}
 							const Eigen::MatrixXd F = Jk * W[k].inverse();

@@ -661,10 +661,35 @@ namespace polyfem::varform
 			return;
 		}
 
-		if (space.disc_orders.maxCoeff() >= 4 || space.disc_orders.maxCoeff() != space.disc_orders.minCoeff())
+		if (space.disc_orders.maxCoeff() >= 4)
 		{
-			logger().warn("Node ordering disabled, it works only for p < 4 and uniform order!");
+			logger().warn("Node ordering disabled, it works only for p < 4!");
 			return;
+		}
+
+		// With mixed orders (space/advanced/mixed_order_input_nodes) the mapping is
+		// partial: an input node becomes an FE node only where the space has a node of
+		// that order (an edge of the input mesh shared by P3 elements only keeps its two
+		// high-order input nodes; one touching a P1 element has none, its values follow
+		// from the P1 element), and the others map to -1.
+		if (space.disc_orders.maxCoeff() != space.disc_orders.minCoeff())
+		{
+			if (!args.value(json::json_pointer("/space/advanced/mixed_order_input_nodes"), false))
+			{
+				logger().warn("Node ordering disabled for mixed element orders (enable it with space/advanced/mixed_order_input_nodes)");
+				return;
+			}
+			// A shared edge or face takes the lower order and the higher-order element
+			// expresses it through the lower-order basis evaluated at its nodes. For
+			// Bernstein bases (control coefficients, not point values) that is exact only
+			// when the lower order is 1 (linear precision).
+			const int p_max = space.disc_orders.maxCoeff();
+			if (basis_type == "Bernstein")
+				for (int e = 0; e < space.disc_orders.size(); ++e)
+					if (space.disc_orders[e] != 1 && space.disc_orders[e] != p_max)
+						log_and_throw_error(
+							"space/advanced/mixed_order_input_nodes with Bernstein bases: element orders must be 1 or {} (element {} has order {})",
+							p_max, e, space.disc_orders[e]);
 		}
 
 		if (!mesh.is_conforming())

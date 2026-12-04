@@ -15,6 +15,13 @@ Variants:
   option2            solver/advanced/bernstein_validity on (defaults: element_weight mean), check_inversion Discrete
   option2_volume     as option2 with element_weight volume (the AMIPS bound itself)
   option2_static     as option2 with check_inversion ConservativeStatic (unused while option 2 is on)
+  option2_touching   as option2 with mixed orders: P3 on the elements touching a constrained node, P1
+                     elsewhere (orders_near_constraints.py --set touching, written to the run's
+                     orders.txt; space/advanced/mixed_order_input_nodes on; needs h5dump)
+  option2_minimal    as option2_touching with only the P3 elements needed to keep every constrained
+                     node (--set minimal)
+The mixed-order variants save the solution with reorder_nodes, one row per input node, as
+Bernstein coefficients of the displacement.
 """
 import argparse
 import concurrent.futures as cf
@@ -22,6 +29,7 @@ import copy
 import json
 import os
 import subprocess
+import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -47,7 +55,25 @@ VARIANTS = {
     "option2": lambda c: with_option2(c),
     "option2_volume": lambda c: with_option2(c, element_weight="volume"),
     "option2_static": lambda c: with_option2(c, check="ConservativeStatic"),
+    "option2_touching": lambda c: with_option2(c),
+    "option2_minimal": lambda c: with_option2(c),
 }
+# mixed-order variants: the order set passed to orders_near_constraints.py
+ORDER_SETS = {"option2_touching": "touching", "option2_minimal": "minimal"}
+
+
+def with_orders(c, run_dir, order_set):
+    """P3 near the constraints, P1 elsewhere: write the run's orders.txt and switch the space to it."""
+    cons = c.get("constraints", {})
+    files = [s["data"] for s in cons.get("soft", [])] + list(cons.get("hard", []))
+    orders = os.path.join(run_dir, "orders.txt")
+    subprocess.run([sys.executable, "-I", os.path.join(HERE, "orders_near_constraints.py"), c["geometry"][0]["mesh"], orders, *files, "--set", order_set],
+                   check=True, capture_output=True, text=True)
+    space = c.setdefault("space", {})
+    space["discr_order"] = orders
+    space.setdefault("advanced", {})["mixed_order_input_nodes"] = True
+    c["output"]["data"].setdefault("advanced", {})["reorder_nodes"] = True
+    return c
 
 
 def make_config(case_dir, variant):
@@ -67,7 +93,10 @@ def make_config(case_dir, variant):
 def run(case_dir, out_dir, variant, binary, timeout):
     d = os.path.join(out_dir, os.path.basename(case_dir), variant)
     os.makedirs(d, exist_ok=True)
-    json.dump(make_config(case_dir, variant), open(os.path.join(d, "run.json"), "w"), indent=1)
+    c = make_config(case_dir, variant)
+    if variant in ORDER_SETS:
+        with_orders(c, d, ORDER_SETS[variant])
+    json.dump(c, open(os.path.join(d, "run.json"), "w"), indent=1)
     t0 = time.time()
     with open(os.path.join(d, "stdout.log"), "w") as out:
         p = subprocess.Popen([binary, "-j", "run.json", "--max_threads", "1"], cwd=d, stdout=out, stderr=subprocess.STDOUT)

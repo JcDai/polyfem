@@ -84,6 +84,121 @@ namespace polyfem::solver
 			const io::HDF5IO constraint(resources.materialize(path));
 			callback(constraint, "/");
 		}
+
+		/// FE node of each input node a constraint resource refers to: in_node_to_node
+		/// (input node -> FE node), after the resource's own local2global if it has one.
+		/// Input nodes past the end of in_node_to_node or mapped to -1 are not FE nodes
+		/// (with mixed element orders, the high-order nodes of the lower-order elements)
+		/// and get -1. Empty means the identity (no input node ordering is available).
+		std::vector<int> constraint_local2global(
+			const io::ResourceIO &file,
+			const std::string &local2global_path,
+			const Eigen::VectorXi &in_node_to_node)
+		{
+			const auto fe_node = [&](const int v) { return v >= 0 && v < in_node_to_node.size() ? in_node_to_node[v] : -1; };
+			std::vector<int> local2global;
+			if (file.exists(local2global_path))
+				local2global = file.read_int_vector(local2global_path);
+			if (local2global.empty())
+			{
+				local2global.resize(in_node_to_node.size());
+				for (int i = 0; i < local2global.size(); ++i)
+					local2global[i] = in_node_to_node[i];
+			}
+			else
+			{
+				for (auto &v : local2global)
+					v = fe_node(v);
+			}
+			return local2global;
+		}
+
+		/// Check that every nonzero entry of a constraint matrix lands on an FE node, and
+		/// pad local2global with -1 to cover every column (scatter_matrix reads it for
+		/// each entry). Column c is node c when per_node, else node c / dim.
+		void check_constraint_columns(
+			const std::string &what,
+			const std::vector<int> &cols,
+			const std::vector<double> &vals,
+			const bool per_node,
+			const int dim,
+			std::vector<int> &local2global)
+		{
+			if (local2global.empty())
+				return;
+			int n_bad = 0, first_bad = -1;
+			for (size_t k = 0; k < cols.size(); ++k)
+			{
+				const int node = per_node ? cols[k] : cols[k] / dim;
+				if (node >= int(local2global.size()))
+					local2global.resize(node + 1, -1);
+				if (vals[k] != 0 && local2global[node] < 0)
+				{
+					if (first_bad < 0)
+						first_bad = node;
+					++n_bad;
+				}
+			}
+			if (n_bad > 0)
+				log_and_throw_error(
+					"{}: {} nonzero entries are on input nodes that are not nodes of the FE space (first: local node {}). "
+					"With mixed element orders, every element around an edge or face carrying a constrained node needs the higher order.",
+					what, n_bad, first_bad);
+		}
+
+		void check_constraint_columns(
+			const std::string &what, const Eigen::MatrixXd &A, const bool per_node, const int dim, std::vector<int> &local2global)
+		{
+			std::vector<int> cols;
+			std::vector<double> vals;
+			for (int j = 0; j < A.cols(); ++j)
+				for (int i = 0; i < A.rows(); ++i)
+				{
+					cols.push_back(j);
+					vals.push_back(A(i, j));
+				}
+			check_constraint_columns(what, cols, vals, per_node, dim, local2global);
+		}
+
+		/// If the resource carries x0 (rest positions of its input nodes, one row each)
+		/// and no local2global of its own, check that the FE nodes they map to are there:
+		/// a wrong node mapping would otherwise constrain the wrong nodes silently.
+		void check_constraint_positions(
+			const std::string &what,
+			const io::ResourceIO &file,
+			const std::string &x0_path,
+			const bool has_own_local2global,
+			const std::vector<int> &local2global,
+			const std::vector<basis::ElementBases> &bases)
+		{
+			if (has_own_local2global || local2global.empty() || !file.exists(x0_path))
+				return;
+			const Eigen::MatrixXd x0 = file.read_matrix(x0_path);
+			std::vector<RowVectorNd> fe_pos;
+			for (const auto &eb : bases)
+				for (const auto &b : eb.bases)
+					if (b.global().size() == 1)
+					{
+						const auto &g = b.global()[0];
+						if (g.index >= int(fe_pos.size()))
+							fe_pos.resize(g.index + 1);
+						fe_pos[g.index] = g.node;
+					}
+			double max_dev = 0;
+			int n_checked = 0;
+			for (int v = 0; v < std::min<int>(x0.rows(), local2global.size()); ++v)
+			{
+				const int n = local2global[v];
+				if (n < 0 || n >= int(fe_pos.size()) || fe_pos[n].size() != x0.cols())
+					continue;
+				max_dev = std::max(max_dev, (fe_pos[n] - x0.row(v)).norm());
+				++n_checked;
+			}
+			const double diag = (x0.colwise().maxCoeff() - x0.colwise().minCoeff()).norm();
+			logger().debug("{}: {} input nodes mapped to FE nodes, max |x0 - node| = {:g} (bbox diagonal {:g})", what, n_checked, max_dev, diag);
+			if (max_dev > 1e-8 * std::max(diag, 1.0))
+				logger().warn("{}: input nodes are mapped to FE nodes that are not at their x0 position (max distance {:g}); the node mapping may be wrong", what, max_dev);
+		}
 	} // namespace
 
 	std::vector<std::shared_ptr<Form>> SolveData::init_forms(
@@ -105,6 +220,7 @@ namespace polyfem::solver
 		const ElementInversionCheck check_inversion,
 		const unsigned conservative_max_iter,
 		const json &bernstein_validity,
+		const bool mixed_order_input_nodes,
 
 		// Body form
 		const int n_pressure_bases,
@@ -238,6 +354,7 @@ namespace polyfem::solver
 				log_and_throw_error("solver/advanced/bernstein_validity/element_weight must be \"volume\" or \"mean\", not {}", element_weight);
 			p.mean_element_weight = element_weight == "mean";
 			p.diagnostics = bv.value("diagnostics", p.diagnostics);
+			p.mixed_orders = mixed_order_input_nodes;
 			bernstein_form = std::make_shared<BernsteinValidityForm>(n_bases, bases, geom_bases, assembler, is_volume, p);
 			// Before the elastic form: FullNLProblem::is_step_valid stops at the
 			// first form that rejects, and this one should see the full step.
@@ -397,58 +514,70 @@ namespace polyfem::solver
 			logger().debug("Setting up hard constraints for {}", path);
 			with_constraint_resource(resources, path, [&](const io::ResourceIO &file, const std::string &group) {
 				const auto child = [&](const std::string &name) { return constraint_child(group, name); };
-				std::vector<int> local2global;
-				if (file.exists(child("local2global")))
-					local2global = file.read_int_vector(child("local2global"));
-
-				if (local2global.empty())
-				{
-					local2global.resize(in_node_to_node.size());
-					for (int i = 0; i < local2global.size(); ++i)
-						local2global[i] = in_node_to_node[i];
-				}
-				else
-				{
-					for (auto &v : local2global)
-						v = in_node_to_node[v];
-				}
+				const std::string what = fmt::format("Hard constraint {}", path);
+				std::vector<int> local2global = constraint_local2global(file, child("local2global"), in_node_to_node);
 
 				const Eigen::MatrixXd bin = file.read_matrix(child("b"));
+				const bool per_node = bin.cols() == dim;
 				StiffnessMatrix A, A_proj;
 				Eigen::MatrixXd b, b_proj;
+
+				// The projection (A_proj, b_proj) is a basis of the constraint null space over
+				// every input node. With mixed element orders some input nodes are not FE nodes,
+				// and keeping the rows of those that are leaves a rank-deficient basis: leave it
+				// out then, and the solver computes the null space from A.
+				const auto projection_fits = [&](const Eigen::MatrixXd &bp) {
+					if (local2global.empty())
+						return true;
+					const int n = bp.cols() == dim ? bp.rows() : bp.size() / dim;
+					int n_missing = 0;
+					for (int v = 0; v < n; ++v)
+						n_missing += v >= int(local2global.size()) || local2global[v] < 0;
+					if (n_missing > 0)
+						logger().info("{}: {} of the {} input nodes of its projection (A_proj, b_proj) are not FE nodes; "
+									  "leaving the projection out, the constraint null space is computed from A",
+									  what, n_missing, n);
+					return n_missing == 0;
+				};
 
 				if (file.exists(child("A")))
 				{
 					const Eigen::MatrixXd Ain = file.read_matrix(child("A"));
+					check_constraint_columns(what, Ain, per_node, dim, local2global);
 					utils::scatter_matrix(ndof, dim, Ain, bin, local2global, A, b);
 					if (file.exists(child("A_proj")))
 					{
 						if (!file.exists(child("b_proj")))
 							log_and_throw_error("Missing b_proj in hard constraint resource");
-						utils::scatter_matrix_col(
-							ndof, dim, file.read_matrix(child("A_proj")), file.read_matrix(child("b_proj")),
-							local2global, A_proj, b_proj);
+						const Eigen::MatrixXd bp = file.read_matrix(child("b_proj"));
+						if (projection_fits(bp))
+							utils::scatter_matrix_col(ndof, dim, file.read_matrix(child("A_proj")), bp, local2global, A_proj, b_proj);
 					}
 				}
 				else
 				{
+					const std::vector<int> cols = file.read_int_vector(child("A_triplets/cols"));
+					const std::vector<double> vals = file.read_double_vector(child("A_triplets/values"));
+					check_constraint_columns(what, cols, vals, per_node, dim, local2global);
 					utils::scatter_matrix(
 						ndof, dim, file.read_long_vector(child("A_triplets/shape")),
-						file.read_int_vector(child("A_triplets/rows")), file.read_int_vector(child("A_triplets/cols")),
-						file.read_double_vector(child("A_triplets/values")), bin, local2global, A, b);
+						file.read_int_vector(child("A_triplets/rows")), cols, vals, bin, local2global, A, b);
 
 					if (file.is_group(child("A_proj_triplets")))
 					{
 						for (const std::string &required : {"b_proj", "A_proj_triplets/rows", "A_proj_triplets/cols", "A_proj_triplets/values", "A_proj_triplets/shape"})
 							if (!file.exists(child(required)))
 								log_and_throw_error("Missing {} in hard constraint resource", required);
-						utils::scatter_matrix_col(
-							ndof, dim, file.read_long_vector(child("A_proj_triplets/shape")),
-							file.read_int_vector(child("A_proj_triplets/rows")), file.read_int_vector(child("A_proj_triplets/cols")),
-							file.read_double_vector(child("A_proj_triplets/values")), file.read_matrix(child("b_proj")),
-							local2global, A_proj, b_proj);
+						const Eigen::MatrixXd bp = file.read_matrix(child("b_proj"));
+						if (projection_fits(bp))
+							utils::scatter_matrix_col(
+								ndof, dim, file.read_long_vector(child("A_proj_triplets/shape")),
+								file.read_int_vector(child("A_proj_triplets/rows")), file.read_int_vector(child("A_proj_triplets/cols")),
+								file.read_double_vector(child("A_proj_triplets/values")), bp,
+								local2global, A_proj, b_proj);
 					}
 				}
+				check_constraint_positions(what, file, child("x0"), file.exists(child("local2global")), local2global, bases);
 
 				al_form.push_back(std::make_shared<MatrixLagrangianForm>(A, b, A_proj, b_proj));
 			});
@@ -463,33 +592,31 @@ namespace polyfem::solver
 			logger().debug("Setting up soft constraints for {}", path);
 			with_constraint_resource(resources, path, [&](const io::ResourceIO &file, const std::string &group) {
 				const auto child = [&](const std::string &name) { return constraint_child(group, name); };
-				std::vector<int> local2global;
-				if (file.exists(child("local2global")))
-					local2global = file.read_int_vector(child("local2global"));
-				if (local2global.empty())
-				{
-					local2global.resize(in_node_to_node.size());
-					for (int i = 0; i < local2global.size(); ++i)
-						local2global[i] = in_node_to_node[i];
-				}
-				else
-				{
-					for (auto &v : local2global)
-						v = in_node_to_node[v];
-				}
+				const std::string name = j.value("name", "");
+				const std::string what = fmt::format("Soft constraint '{}'", name.empty() ? path : name);
+				std::vector<int> local2global = constraint_local2global(file, child("local2global"), in_node_to_node);
 
 				const Eigen::MatrixXd bin = file.read_matrix(child("b"));
+				const bool per_node = bin.cols() == dim;
 				StiffnessMatrix A;
 				Eigen::MatrixXd b;
 				if (file.exists(child("A")))
-					utils::scatter_matrix(ndof, dim, file.read_matrix(child("A")), bin, local2global, A, b);
+				{
+					const Eigen::MatrixXd Ain = file.read_matrix(child("A"));
+					check_constraint_columns(what, Ain, per_node, dim, local2global);
+					utils::scatter_matrix(ndof, dim, Ain, bin, local2global, A, b);
+				}
 				else
+				{
+					const std::vector<int> cols = file.read_int_vector(child("A_triplets/cols"));
+					const std::vector<double> vals = file.read_double_vector(child("A_triplets/values"));
+					check_constraint_columns(what, cols, vals, per_node, dim, local2global);
 					utils::scatter_matrix(
 						ndof, dim, file.read_long_vector(child("A_triplets/shape")),
-						file.read_int_vector(child("A_triplets/rows")), file.read_int_vector(child("A_triplets/cols")),
-						file.read_double_vector(child("A_triplets/values")), bin, local2global, A, b);
+						file.read_int_vector(child("A_triplets/rows")), cols, vals, bin, local2global, A, b);
+				}
+				check_constraint_positions(what, file, child("x0"), file.exists(child("local2global")), local2global, bases);
 
-				const std::string name = j.value("name", "");
 				forms.push_back(std::make_shared<QuadraticPenaltyForm>(
 					A, b, weight, name.empty() ? fmt::format("quadratic-penalty({})", path) : name));
 			});

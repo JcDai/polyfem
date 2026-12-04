@@ -1,0 +1,48 @@
+{
+    "space": {
+        "discr_order": "orders_touching.txt",
+        "basis_type": "Bernstein",
+        "advanced": {
+            "mixed_order_input_nodes": true
+        }
+    },
+    "geometry": [
+        {
+            "mesh": "mesh_cubic.msh",
+            "volume_selection": 1,
+            "surface_selection": 1
+        }
+    ],
+    "constraints": {
+        "soft": [
+            {"weight": 100, "data": "mesh_cubic_system.h5", "name": "fitting"},
+            {"weight": 1, "data": "mesh_cubic_laplacian_system.h5", "name": "laplacian"}
+        ]
+    },
+    "boundary_conditions": {
+        "dirichlet_boundary": [{"id": 1, "value": [0.0, 0.0, 0.0]}]
+    },
+    "materials": [
+        {"id": 1, "type": "AMIPS", "use_rest_pose": true, "power": 1}
+    ],
+    "solver": {
+        "nonlinear": {
+            "first_grad_norm_tol": 0,
+            "rel_grad_norm_tol": 0.0001,
+            "solver": "Newton",
+            "Newton": {"residual_tolerance": 1000000.0}
+        },
+        "advanced": {
+            "check_inversion": "Discrete",
+            "bernstein_validity": {"enabled": true}
+        },
+        "linear": {"solver": "Eigen::AccelerateLLT"}
+    },
+    "output": {
+        "log": {"path": "log.txt", "level": "debug"},
+        "data": {
+            "solution": "solution.txt",
+            "advanced": {"reorder_nodes": true}
+        }
+    }
+}
