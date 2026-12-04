@@ -41,6 +41,84 @@
 
 namespace polyfem::varform
 {
+	namespace
+	{
+		/// Whether some input-mesh nodes are not FE nodes because the element orders
+		/// differ, while a separate geometry mapping still has every input node (a
+		/// high-order simplicial input mesh): then the solution in input-node order
+		/// has to be evaluated, not gathered.
+		bool needs_evaluated_input_nodes(const mesh::Mesh &mesh, const FESpace &space)
+		{
+			if (space.disc_orders.size() == 0 || space.disc_orders.minCoeff() == space.disc_orders.maxCoeff())
+				return false;
+			if (space.is_iso_parametric() || !space.geometry || !space.geometry->mesh_nodes || !space.geometry->bases)
+				return false;
+			for (int e = 0; e < mesh.n_elements(); ++e)
+				if (!mesh.is_simplex(e))
+					return false;
+			return true;
+		}
+
+		/// Solution at every input-mesh node, one row per input node, with the meaning the
+		/// uniform-order output has: the dof value (a Bernstein coefficient for Bernstein
+		/// bases) for the input nodes that are FE nodes. The others (e.g. the high-order
+		/// nodes of the P1 elements in a P3 input mesh) get the FE solution evaluated at
+		/// their reference position, found through the geometry nodes that carry their
+		/// input id. That value is their coefficient in the solution written in the higher
+		/// order when the basis is nodal (Lagrange), or, for Bernstein bases, when the
+		/// lower order is 1 (linear precision: the elevated coefficients of a linear
+		/// function are its values at the lattice points).
+		Eigen::MatrixXd evaluated_input_node_displacements(const mesh::Mesh &mesh, const FESpace &space, const Eigen::MatrixXd &nodal)
+		{
+			const GeometryMapping &geom = *space.geometry;
+			const std::vector<int> &geom_in = geom.mesh_nodes->in_ordered_vertices();
+			int n_in = space.space_in_node_to_node.size();
+			for (const int v : geom_in)
+				n_in = std::max(n_in, v + 1);
+
+			Eigen::MatrixXd out = Eigen::MatrixXd::Zero(n_in, nodal.cols());
+			std::vector<bool> done(n_in, false);
+			for (int in = 0; in < space.space_in_node_to_node.size(); ++in)
+			{
+				const int node = space.space_in_node_to_node(in);
+				if (node >= 0 && node < nodal.rows())
+				{
+					out.row(in) = nodal.row(node);
+					done[in] = true;
+				}
+			}
+			const auto &bases = space.basis_list();
+			const auto &gbases = space.geometry_basis_list();
+			Eigen::MatrixXd local_pts, val;
+			for (int e = 0; e < int(bases.size()); ++e)
+			{
+				if (mesh.is_volume())
+					autogen::p_nodes_3d(geom.disc_orders(e), local_pts);
+				else
+					autogen::p_nodes_2d(geom.disc_orders(e), local_pts);
+				for (int j = 0; j < int(gbases[e].bases.size()); ++j)
+				{
+					const auto &g = gbases[e].bases[j].global();
+					if (g.size() != 1 || g[0].index < 0 || g[0].index >= int(geom_in.size()))
+						continue;
+					const int in = geom_in[g[0].index];
+					if (in < 0 || done[in])
+						continue;
+					Eigen::RowVectorXd u = Eigen::RowVectorXd::Zero(nodal.cols());
+					for (const auto &b : bases[e].bases)
+					{
+						b.eval_basis(local_pts.row(j), val);
+						for (const auto &bg : b.global())
+							u += val(0) * bg.val * nodal.row(bg.index);
+					}
+					out.row(in) = u;
+					done[in] = true;
+				}
+			}
+			return out;
+		}
+	} // namespace
+
 	void ElasticVarForm::serialize_checkpoint(
 		io::CheckpointWriter &writer,
 		const Eigen::MatrixXd &solution,
@@ -1461,6 +1539,9 @@ namespace polyfem::varform
 			return io::write_matrix(path, primary_solution);
 
 		const Eigen::MatrixXd nodal_solution = utils::unflatten(primary_solution, dim);
+		if (needs_evaluated_input_nodes(*mesh_, space_))
+			return io::write_matrix(path, evaluated_input_node_displacements(*mesh_, space_, nodal_solution));
+
 		Eigen::MatrixXd reordered = Eigen::MatrixXd::Zero(nodal_solution.rows(), nodal_solution.cols());
 		for (int input_node = 0; input_node < space_.space_in_node_to_node.size(); ++input_node)
 		{
