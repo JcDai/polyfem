@@ -331,6 +331,8 @@ namespace polyfem::solver
 
 		if (is_conservative(check_inversion_))
 		{
+			// fail here, not in the line search, where the error counts as a rejected step
+			utils::check_conservative_support(is_volume_ ? 3 : 2, bases_, geom_bases_);
 			// The rest state is certified valid at the first check
 			// (validate_rest()), once degenerate corners, if any, are loaded.
 			rest_nodes_ = utils::rest_nodes(is_volume_ ? 3 : 2, bases_, geom_bases_);

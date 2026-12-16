@@ -1157,6 +1157,36 @@ namespace polyfem::utils
 	}
 
 	// Debug utility: counts elements with invalid Jacobian in a given configuration.
+	bool conservative_check_supported(
+		const int dim,
+		const std::vector<basis::ElementBases> &bases,
+		const std::vector<basis::ElementBases> &gbases)
+	{
+#ifdef POLYFEM_WITH_MISO
+		if (bases.empty())
+			return true;
+		// the orders the switches in count_invalid(), is_valid() and max_time_step() handle
+		const int order = control_point_order(bases, gbases);
+		return order >= 1 && order <= (dim == 2 ? 4 : 3);
+#else
+		return false;
+#endif
+	}
+
+	void check_conservative_support(
+		const int dim,
+		const std::vector<basis::ElementBases> &bases,
+		const std::vector<basis::ElementBases> &gbases)
+	{
+		if (conservative_check_supported(dim, bases, gbases))
+			return;
+#ifdef POLYFEM_WITH_MISO
+		throw_unsupported(dim, control_point_order(bases, gbases));
+#else
+		log_and_throw_error("Enable Bezier or Miso library to allow robust Jacobian check!");
+#endif
+	}
+
 	// Not used in the solve loop; called for diagnostics and visualization.
 	std::vector<int> count_invalid(
 		const int dim,

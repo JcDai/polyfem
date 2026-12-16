@@ -63,9 +63,12 @@ namespace polyfem::solver
 			bool refine = true;
 			/// Project each element's Hessian to PSD.
 			bool project_hessian = true;
-			/// Quadrature order of the Jensen numerators (<= 0: exact for straight elements).
+			/// Quadrature order of the Jensen numerators (<= 0: exact for straight elements). The
+			/// weights must be positive: where polyfem's rule of that order has non-positive
+			/// weights (tetrahedra, order 15) or above order 15, a conical product rule is used.
 			int quadrature_order = -1;
-			/// Certify the result with the conservative static check (utils::is_valid) when the solve finishes.
+			/// Certify the result with the conservative static check (utils::is_valid) when the
+			/// solve finishes; skipped, with a warning, for elements it does not support.
 			bool final_check = true;
 			/// Scale every element's AMIPS bound by the mean element volume instead of its own volume
 			/// (every element counts as much as an element of mean size: stiffens small elements).
@@ -109,11 +112,24 @@ namespace polyfem::solver
 		void set_constraint_info(const std::vector<int> &fixed_dofs,
 								 const std::vector<std::pair<std::string, std::vector<int>>> &penalty_dofs);
 
+		/// Worst results of self_test() over the elements it checks.
+		struct SelfTestResult
+		{
+			int n_elements = 0;          ///< elements checked
+			double exact_rel = 0;        ///< |det J - Bernstein form| / max |det J|
+			bool lower_bound_ok = true;  ///< det J >= the smallest coefficient on every leaf
+			double gradient_rel = 0;     ///< finite differences vs gradient (best step size)
+			double hessian_rel = 0;      ///< finite differences of the gradient vs Hessian (best step size)
+			double step_margin = std::numeric_limits<double>::infinity(); ///< min over [0, min(certified step, 1)] of b(t) / (tau b(0)): >= 1
+			bool jensen_ok = true;       ///< Jensen bound >= AMIPS by fine quadrature
+			double assembly_rel = 0;     ///< Hessian assembly vs the triplet assembly
+		};
+
 		/// Checks on a few elements at configuration x (exactness of the Bernstein
 		/// form, finite differences of the derivatives, the certified step, the
-		/// Jensen bound); logs the results. Run by init() when the environment
-		/// variable POLYFEM_BERNSTEIN_SELFTEST is set.
-		void self_test(const Eigen::VectorXd &x);
+		/// Jensen bound, the Hessian assembly); logs and returns the results. Run
+		/// by init() when the environment variable POLYFEM_BERNSTEIN_SELFTEST is set.
+		SelfTestResult self_test(const Eigen::VectorXd &x);
 
 		// ---- per-element evaluation, exposed for testing
 		/// Energy, gradient (local dofs, node-major) and Hessian of element e.
