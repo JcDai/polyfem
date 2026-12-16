@@ -1955,13 +1955,13 @@
         "pointer": "/solver/advanced/bernstein_validity/quadrature_order",
         "default": -1,
         "type": "int",
-        "doc": "Quadrature order of the bound's numerators; <= 0 for the order exact on straight elements."
+        "doc": "Quadrature order of the bound's numerators; <= 0 for the order exact on straight elements. The weights must be positive (the bound needs nonnegative numerators): where polyfem's rule of that order has non-positive weights (tetrahedra, order 15, used by P4) or none exists (above 15), a conical product rule of that order is used."
     },
     {
         "pointer": "/solver/advanced/bernstein_validity/final_check",
         "default": true,
         "type": "bool",
-        "doc": "Run the conservative static check on the result when the solve finishes."
+        "doc": "Run the conservative static check on the result when the solve finishes. Skipped, with a warning, for elements it does not support (tetrahedra above P3)."
     },
     {
         "pointer": "/solver/advanced/bernstein_validity/element_weight",
