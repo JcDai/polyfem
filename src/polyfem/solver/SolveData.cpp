@@ -497,8 +497,23 @@ namespace polyfem::solver
 						file.read_double_vector(child("A_triplets/values")), bin, local2global, A, b);
 
 				const std::string name = j.value("name", "");
-				forms.push_back(std::make_shared<QuadraticPenaltyForm>(
-					A, b, weight, name.empty() ? fmt::format("quadratic-penalty({})", path) : name));
+				auto term = std::make_shared<QuadraticPenaltyForm>(
+					A, b, weight, name.empty() ? fmt::format("quadratic-penalty({})", path) : name);
+				const double ratio = j.value("fitting_distance_ratio", 0.0);
+				if (ratio != 0)
+				{
+					if (dim != 3 || bin.cols() != 3 || !file.exists(child("x0")))
+						log_and_throw_error("Incremental fitting needs 3D fitting rows and mesh x0");
+					const Eigen::MatrixXd rest = file.read_matrix(child("x0"));
+					if (!rest.rows() || rest.cols() != 3 || !rest.allFinite())
+						log_and_throw_error("Invalid fitting reference coordinates");
+					const double diagonal = (rest.colwise().maxCoeff() - rest.colwise().minCoeff()).norm();
+					std::vector<double> weights;
+					if (file.exists(child("sample_weights")))
+						weights = file.read_double_vector(child("sample_weights"));
+					term->enable_incremental_fitting(ratio * diagonal, weights);
+				}
+				forms.push_back(term);
 			});
 		}
 
