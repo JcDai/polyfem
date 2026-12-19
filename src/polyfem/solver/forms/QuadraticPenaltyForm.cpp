@@ -1,11 +1,12 @@
 #include "QuadraticPenaltyForm.hpp"
 
+#include <algorithm>
 #include <cmath>
-#include <limits>
 #include <polyfem/utils/Logger.hpp>
 
 namespace polyfem::solver
 {
+	constexpr double max_incremental_fitting_weight = 1e12;
 
 	QuadraticPenaltyForm::QuadraticPenaltyForm(const StiffnessMatrix &A,
 											   const Eigen::MatrixXd &b,
@@ -26,6 +27,7 @@ namespace polyfem::solver
 			|| !A_.rows() || A_.rows() % 3 || b_.cols() != 1)
 			log_and_throw_error("Invalid incremental fitting term, weight or tolerance");
 
+		penalty_weight_ = std::min(penalty_weight_, max_incremental_fitting_weight);
 		tolerance_ = tolerance;
 		inverse_row_scale_ = Eigen::VectorXd::Ones(A_.rows() / 3);
 		if (!sample_weights.empty())
@@ -55,11 +57,9 @@ namespace polyfem::solver
 					  iteration, distance_, tolerance_, penalty_weight_);
 		if (distance_ < tolerance_)
 			return true;
-		if (iteration > 0 && iteration < limit && iteration % 10 == 0)
+		if (iteration > 0 && iteration < limit && iteration % 10 == 0 && penalty_weight_ < max_incremental_fitting_weight)
 		{
-			if (penalty_weight_ > std::numeric_limits<double>::max() / 10)
-				log_and_throw_error("Incremental fitting weight overflow");
-			penalty_weight_ *= 10;
+			penalty_weight_ = std::min(10 * penalty_weight_, max_incremental_fitting_weight);
 			logger().info("Incremental fitting weight for step {}: {:.12g}", iteration + 1, penalty_weight_);
 		}
 		return false;

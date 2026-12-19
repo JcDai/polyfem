@@ -2648,7 +2648,7 @@
         "pointer": "/constraints/soft/*/fitting_distance_ratio",
         "default": 0,
         "type": "float",
-        "doc": "Positive values enable incremental C0 fitting. Stop below this fraction of the x0 bounding box diagonal and multiply the fitting penalty by ten every ten accepted steps."
+        "doc": "Positive values enable incremental C0 fitting. Stop below this fraction of the x0 bounding box diagonal and multiply the fitting penalty by ten every ten accepted steps. The initial and updated incremental fitting weights are capped at 1e12."
     },
     {
         "pointer": "/constraints/soft/*/weight",
