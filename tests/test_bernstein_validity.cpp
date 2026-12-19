@@ -1,0 +1,562 @@
+////////////////////////////////////////////////////////////////////////////////
+#include <polyfem/solver/forms/BernsteinValidityForm.hpp>
+#include <polyfem/assembler/AMIPSEnergy.hpp>
+#include <polyfem/autogen/auto_p_bases.hpp>
+#include <polyfem/io/ResourceIO.hpp>
+#include <polyfem/quadrature/TetQuadrature.hpp>
+#include <polyfem/quadrature/TriQuadrature.hpp>
+#include <polyfem/utils/Jacobian.hpp>
+#include <polyfem/Units.hpp>
+
+#include <polysolve/nonlinear/PostStepData.hpp>
+
+#include <finitediff.hpp>
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <Eigen/Eigenvalues>
+
+#include <cmath>
+#include <limits>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+////////////////////////////////////////////////////////////////////////////////
+
+using namespace polyfem;
+using solver::BernsteinValidityForm;
+using Params = BernsteinValidityForm::Params;
+using Bound = BernsteinValidityForm::Bound;
+using SmoothHessian = BernsteinValidityForm::SmoothHessian;
+
+namespace
+{
+	constexpr double inf = std::numeric_limits<double>::infinity();
+
+	/// One cubic Bernstein simplex with control points @p cp (polyfem node order);
+	/// local basis i is global node i with weight 1.
+	basis::ElementBases bernstein_p3(const Eigen::MatrixXd &cp)
+	{
+		const int dim = cp.cols();
+		const int n = dim == 3 ? 20 : 10;
+		basis::ElementBases result;
+		result.bases.resize(n);
+		for (int i = 0; i < n; ++i)
+		{
+			result.bases[i].init(3, i, i, cp.row(i));
+			result.bases[i].set_basis([i, dim](const Eigen::MatrixXd &uv, Eigen::MatrixXd &v) {
+				if (dim == 3)
+					autogen::p_basis_value_3d(true, 3, i, uv, v);
+				else
+					autogen::p_basis_value_2d(true, 3, i, uv, v);
+			});
+			result.bases[i].set_grad([i, dim](const Eigen::MatrixXd &uv, Eigen::MatrixXd &v) {
+				if (dim == 3)
+					autogen::p_grad_basis_value_3d(true, 3, i, uv, v);
+				else
+					autogen::p_grad_basis_value_2d(true, 3, i, uv, v);
+			});
+		}
+		return result;
+	}
+
+	Eigen::MatrixXd p3_nodes(const int dim)
+	{
+		Eigen::MatrixXd x;
+		if (dim == 3)
+			autogen::p_nodes_3d(3, x);
+		else
+			autogen::p_nodes_2d(3, x);
+		return x;
+	}
+
+	/// Index of the P3 node at v + (w - v) / 3, v and w vertex indices.
+	int near_node(const int dim, const int v, const int w)
+	{
+		const Eigen::MatrixXd x = p3_nodes(dim);
+		const Eigen::MatrixXd ref = x.topRows(dim + 1);
+		const Eigen::RowVectorXd q = ref.row(v) + (ref.row(w) - ref.row(v)) / 3.;
+		for (int i = 0; i < x.rows(); ++i)
+			if ((x.row(i) - q).cwiseAbs().maxCoeff() < 1e-12)
+				return i;
+		return -1;
+	}
+
+	const io::ResourceIO &test_resources()
+	{
+		static const io::FileSystemIO resources(".");
+		return resources;
+	}
+
+	/// vec of an n x dim matrix in node-major order (index i * dim + d).
+	Eigen::VectorXd node_major(const Eigen::MatrixXd &M)
+	{
+		const Eigen::MatrixXd T = M.transpose();
+		return Eigen::Map<const Eigen::VectorXd>(T.data(), T.size());
+	}
+
+	Eigen::MatrixXd from_node_major(const Eigen::VectorXd &x, const int dim)
+	{
+		return Eigen::Map<const Eigen::MatrixXd>(x.data(), dim, x.size() / dim).transpose();
+	}
+
+	/// Rest control points of the test elements.
+	enum class Rest
+	{
+		Straight,  ///< an affine image of the reference simplex
+		Curved,    ///< curved cubic element
+		Collapsed1, ///< one control point collapsed onto corner 0
+		Collapsed2  ///< two control points collapsed onto corner 0 (3D only)
+	};
+
+	Eigen::MatrixXd rest_nodes(const int dim, const Rest kind, std::vector<utils::DegenerateCorner> &corners)
+	{
+		Eigen::MatrixXd x = p3_nodes(dim);
+		Eigen::MatrixXd M(dim, dim);
+		if (dim == 3)
+			M << 1.0, 0.3, 0.1,
+				0.2, 0.8, 0.0,
+				0.0, 0.1, 1.2;
+		else
+			M << 1.0, 0.3,
+				0.2, 0.8;
+		corners.clear();
+		if (kind == Rest::Curved)
+		{
+			const Eigen::MatrixXd u = x;
+			x.col(0).array() += 0.25 * u.col(0).array() * u.col(1).array();
+			x.col(1).array() += 0.15 * u.col(0).array().square();
+		}
+		else if (kind == Rest::Collapsed1 || kind == Rest::Collapsed2)
+		{
+			corners.resize(1);
+			corners[0].vertex = 0;
+			const int k = kind == Rest::Collapsed1 ? 1 : 2;
+			for (int w = 1; w <= k; ++w)
+			{
+				const int node = near_node(dim, 0, w);
+				x.row(node) = x.row(0);
+				corners[0].near_nodes.push_back(node);
+			}
+		}
+		return x * M.transpose();
+	}
+
+	/// One P3 Bernstein simplex, its JensenAMIPS material and the form on it.
+	struct OneElement
+	{
+		int dim, n;
+		std::vector<basis::ElementBases> bases, geom;
+		assembler::JensenAMIPSEnergy material;
+		utils::DegenerateMesh degenerate;
+		std::vector<utils::DegenerateCorner> corners;
+		std::unique_ptr<BernsteinValidityForm> form;
+
+		OneElement(const int dim_, const Rest kind, const Params &params)
+			: dim(dim_)
+		{
+			const Eigen::MatrixXd rest = rest_nodes(dim, kind, corners);
+			n = rest.rows();
+			bases = {bernstein_p3(rest)};
+			geom = bases;
+			material.set_size(dim);
+			material.add_multimaterial(0, json{{"type", "JensenAMIPS"}, {"weight", 1}, {"normalized", false}}, Units(), test_resources());
+			form = std::make_unique<BernsteinValidityForm>(n, bases, geom, material, dim == 3, params);
+			if (!corners.empty())
+			{
+				degenerate.dim = dim;
+				degenerate.n_per = n;
+				degenerate.corners = corners;
+				form->set_degenerate(&degenerate);
+			}
+			form->init(Eigen::VectorXd::Zero(n * dim));
+		}
+
+		double energy(const Eigen::MatrixXd &U, Eigen::VectorXd *g = nullptr, Eigen::MatrixXd *H = nullptr) const
+		{
+			return form->element_energy(0, U, g, H);
+		}
+
+		/// A random direction that keeps collapsed control points on their corner.
+		Eigen::MatrixXd direction(std::mt19937 &rng) const
+		{
+			std::normal_distribution<double> normal(0., 1.);
+			Eigen::MatrixXd D(n, dim);
+			for (int i = 0; i < n; ++i)
+				for (int d = 0; d < dim; ++d)
+					D(i, d) = normal(rng);
+			for (const auto &c : corners)
+				for (const int near : c.near_nodes)
+					D.row(near) = D.row(c.vertex);
+			return D / D.norm() * std::sqrt(double(n));
+		}
+
+		/// A valid displacement along a random direction, at fraction @p f of the step where
+		/// the smallest coefficient falls to @p margin of its rest value (form with tau = margin).
+		Eigen::MatrixXd displacement(std::mt19937 &rng, const double margin, const double f = 1) const
+		{
+			Params p = form->params();
+			p.tau = margin;
+			BernsteinValidityForm probe(n, const_cast<std::vector<basis::ElementBases> &>(bases), geom, material, dim == 3, p);
+			if (!corners.empty())
+				probe.set_degenerate(&degenerate);
+			probe.init(Eigen::VectorXd::Zero(n * dim));
+			const Eigen::MatrixXd D = 3 * direction(rng); // large enough to invert the element
+			const double t = probe.max_step_size(Eigen::VectorXd::Zero(n * dim), node_major(D));
+			return f * t * D;
+		}
+
+		/// AMIPS (int |F|^2 det(F)^(-2/dim) dV) by fine quadrature: two uniform splits, order 15.
+		double amips(const Eigen::MatrixXd &U) const
+		{
+			quadrature::Quadrature q;
+			if (dim == 3)
+				quadrature::TetQuadrature().get_quadrature(15, q);
+			else
+				quadrature::TriQuadrature().get_quadrature(15, q);
+			std::vector<Eigen::MatrixXd> simplices{p3_nodes(dim).topRows(dim + 1)};
+			for (int level = 0; level < 2; ++level)
+			{
+				std::vector<Eigen::MatrixXd> next;
+				for (const auto &V : simplices)
+					for (int c = 0; c < (1 << dim); ++c)
+					{
+						const Eigen::MatrixXd child = utils::refined_nodes(dim, c); // parent reference coordinates
+						Eigen::MatrixXd bary(dim + 1, dim + 1);
+						bary.col(0) = 1. - child.rowwise().sum().array();
+						bary.rightCols(dim) = child;
+						next.push_back(bary * V);
+					}
+				simplices = std::move(next);
+			}
+			double E = 0;
+			Eigen::MatrixXd g;
+			for (const auto &V : simplices)
+			{
+				const Eigen::MatrixXd E0 = (V.bottomRows(dim).rowwise() - V.row(0)).transpose(); // d xi / d eta
+				const double vol = std::abs(E0.determinant());
+				for (int k = 0; k < q.points.rows(); ++k)
+				{
+					const Eigen::RowVectorXd P = V.row(0) + q.points.row(k) * E0.transpose();
+					Eigen::MatrixXd W = Eigen::MatrixXd::Zero(dim, dim), J;
+					for (int j = 0; j < n; ++j)
+					{
+						geom[0].bases[j].eval_grad(P, g);
+						W += geom[0].bases[j].global()[0].node.transpose() * g.row(0);
+					}
+					J = W;
+					for (int j = 0; j < n; ++j)
+					{
+						bases[0].bases[j].eval_grad(P, g);
+						J += U.row(j).transpose() * g.row(0);
+					}
+					const Eigen::MatrixXd F = J * W.inverse();
+					const double dF = F.determinant();
+					if (!(dF > 0))
+						return inf;
+					E += q.weights(k) * vol * W.determinant() * F.squaredNorm() / std::pow(dF, 2. / dim);
+				}
+			}
+			return E;
+		}
+	};
+
+	Params test_params(const Bound bound)
+	{
+		Params p;
+		p.bound = bound;
+		p.mean_element_weight = false; // the element's own volume: the energy bounds AMIPS
+		p.final_check = false;
+		p.refine = false;
+		return p;
+	}
+
+	/// Directional finite differences of the element energy and gradient at U along dU,
+	/// the best of several steps; errors relative to |g| |dU| and |H| |dU|.
+	std::pair<double, double> fd_errors(const OneElement &el, const Eigen::MatrixXd &U, const Eigen::MatrixXd &dU)
+	{
+		Eigen::VectorXd g, gp, gm;
+		Eigen::MatrixXd H;
+		const double E = el.energy(U, &g, &H);
+		REQUIRE(std::isfinite(E));
+		const Eigen::VectorXd d = node_major(dU);
+		double err_g = inf, err_h = inf;
+		for (const double h : {1e-3, 1e-4, 1e-5, 1e-6, 1e-7})
+		{
+			const double Ep = el.energy(U + h * dU, &gp, nullptr);
+			const double Em = el.energy(U - h * dU, &gm, nullptr);
+			if (!std::isfinite(Ep) || !std::isfinite(Em))
+				continue;
+			err_g = std::min(err_g, std::abs((Ep - Em) / (2 * h) - g.dot(d)) / (g.norm() * d.norm()));
+			err_h = std::min(err_h, ((gp - gm) / (2 * h) - H * d).norm() / (H.norm() * d.norm()));
+		}
+		return {err_g, err_h};
+	}
+
+	std::string rest_name(const Rest r)
+	{
+		switch (r)
+		{
+		case Rest::Straight:
+			return "straight";
+		case Rest::Curved:
+			return "curved";
+		case Rest::Collapsed1:
+			return "one collapsed control point";
+		default:
+			return "two collapsed control points";
+		}
+	}
+
+	std::vector<Rest> rests(const int dim)
+	{
+		if (dim == 3)
+			return {Rest::Straight, Rest::Curved, Rest::Collapsed1, Rest::Collapsed2};
+		return {Rest::Straight, Rest::Curved, Rest::Collapsed1};
+	}
+} // namespace
+
+TEST_CASE("Bernstein validity form element derivatives", "[form][form_derivatives][bernstein_validity]")
+{
+	const int dim = GENERATE(2, 3);
+	const auto bound = GENERATE(Bound::Jensen, Bound::Smooth);
+	std::mt19937 rng(42);
+	for (const Rest rest : rests(dim))
+	{
+		Params p = test_params(bound);
+		p.project_hessian = false; // exact Hessian
+		const OneElement el(dim, rest, p);
+		// moderate (coefficients >= 0.5 of rest) and near-degenerate (>= 1e-3) configurations
+		for (const double margin : {0.5, 1e-2, 1e-3})
+			for (int r = 0; r < 3; ++r)
+			{
+				CAPTURE(dim, rest_name(rest), int(bound), margin, r);
+				const Eigen::MatrixXd U = el.displacement(rng, margin);
+				const Eigen::MatrixXd dU = el.direction(rng);
+				const auto [err_g, err_h] = fd_errors(el, U, dU);
+				CHECK(err_g < 1e-6);
+				CHECK(err_h < 1e-5);
+			}
+	}
+}
+
+TEST_CASE("Bernstein validity form derivatives", "[form][form_derivatives][bernstein_validity]")
+{
+	// Through the form's interface (value, gradient and assembled Hessian), all dofs free.
+	const int dim = GENERATE(2, 3);
+	const auto bound = GENERATE(Bound::Jensen, Bound::Smooth);
+	Params p = test_params(bound);
+	p.project_hessian = false;
+	OneElement el(dim, Rest::Curved, p);
+	std::mt19937 rng(7);
+	for (int r = 0; r < 3; ++r)
+	{
+		const Eigen::VectorXd x = node_major(el.displacement(rng, 0.2));
+		auto &form = *el.form;
+		Eigen::VectorXd grad, fgrad;
+		form.first_derivative(x, grad);
+		fd::finite_gradient(x, [&form](const Eigen::VectorXd &y) { return form.value(y); }, fgrad, fd::AccuracyOrder::FOURTH, 1e-5);
+		CHECK(fd::compare_gradient(grad, fgrad, 1e-5));
+
+		StiffnessMatrix hess;
+		form.second_derivative(x, hess);
+		Eigen::MatrixXd fhess;
+		fd::finite_jacobian(
+			x, [&form](const Eigen::VectorXd &y) { Eigen::VectorXd g; form.first_derivative(y, g); return g; }, fhess,
+			fd::AccuracyOrder::FOURTH, 1e-5);
+		CHECK(fd::compare_hessian(Eigen::MatrixXd(hess), fhess, 1e-4));
+
+		// the assembled Hessian is the element's
+		Eigen::VectorXd g;
+		Eigen::MatrixXd H;
+		el.energy(from_node_major(x, dim), &g, &H);
+		CHECK((Eigen::MatrixXd(hess) - H).norm() <= 1e-12 * H.norm());
+		CHECK((grad - g).norm() <= 1e-12 * g.norm());
+	}
+}
+
+TEST_CASE("Smooth AMIPS bound Hessians", "[bernstein_validity]")
+{
+	const int dim = GENERATE(2, 3);
+	std::mt19937 rng(3);
+	for (const Rest rest : rests(dim))
+	{
+		Params pe = test_params(Bound::Smooth), ps = pe, pp = pe;
+		pe.project_hessian = false;
+		ps.smooth_hessian = SmoothHessian::Semidefinite;
+		pp.smooth_hessian = SmoothHessian::Projected;
+		const OneElement exact(dim, rest, pe), semidefinite(dim, rest, ps), projected(dim, rest, pp);
+		for (const double margin : {0.5, 1e-2, 1e-4})
+			for (int r = 0; r < 3; ++r)
+			{
+				CAPTURE(dim, rest_name(rest), margin, r);
+				const Eigen::MatrixXd U = exact.displacement(rng, margin);
+				Eigen::VectorXd ge, gs, gp;
+				Eigen::MatrixXd He, Hs, Hp;
+				const double Ee = exact.energy(U, &ge, &He);
+				const double Es = semidefinite.energy(U, &gs, &Hs);
+				const double Ep = projected.energy(U, &gp, &Hp);
+				// same energy and gradient whatever the Hessian
+				CHECK(Ee == Es);
+				CHECK(Ee == Ep);
+				CHECK((ge - gs).norm() <= 1e-14 * ge.norm());
+				CHECK((ge - gp).norm() <= 1e-14 * ge.norm());
+
+				// the semidefinite Hessian is PSD without a projection
+				const Eigen::VectorXd ev = Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd>(0.5 * (Hs + Hs.transpose())).eigenvalues();
+				CHECK(ev.minCoeff() >= -1e-10 * ev.cwiseAbs().maxCoeff());
+				const Eigen::VectorXd evp = Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd>(Hp).eigenvalues();
+				CHECK(evp.minCoeff() >= -1e-10 * evp.cwiseAbs().maxCoeff());
+				// and it is a descent metric close to the exact Hessian along the gradient
+				CHECK(ge.dot(Hs * ge) > 0);
+			}
+	}
+}
+
+TEST_CASE("AMIPS bounds hold on valid and nearly degenerate elements", "[bernstein_validity]")
+{
+	const int dim = GENERATE(2, 3);
+	std::mt19937 rng(11);
+	for (const Rest rest : rests(dim))
+	{
+		const OneElement jensen(dim, rest, test_params(Bound::Jensen));
+		const OneElement smooth(dim, rest, test_params(Bound::Smooth));
+		// at rest
+		{
+			const Eigen::MatrixXd Z = Eigen::MatrixXd::Zero(jensen.n, dim);
+			const double E = jensen.amips(Z);
+			CHECK(jensen.energy(Z) >= E * (1 - 1e-9));
+			CHECK(smooth.energy(Z) >= E * (1 - 1e-9));
+		}
+		for (const double margin : {0.5, 1e-1, 1e-2, 1e-3, 1e-4})
+			for (int r = 0; r < 4; ++r)
+			{
+				CAPTURE(dim, rest_name(rest), margin, r);
+				const Eigen::MatrixXd U = smooth.displacement(rng, margin);
+				const double E = smooth.amips(U);
+				REQUIRE(std::isfinite(E));
+				CHECK(smooth.energy(U) >= E * (1 - 1e-9));
+				CHECK(jensen.energy(U) >= E * (1 - 1e-9));
+			}
+	}
+}
+
+TEST_CASE("Smooth AMIPS bound properties", "[bernstein_validity]")
+{
+	const int dim = GENERATE(2, 3);
+	std::mt19937 rng(5);
+	std::normal_distribution<double> normal(0., 1.);
+	const Params p = test_params(Bound::Smooth);
+
+	SECTION("exact for affine maps of straight elements")
+	{
+		const OneElement el(dim, Rest::Straight, p);
+		const OneElement jensen(dim, Rest::Straight, test_params(Bound::Jensen));
+		Eigen::MatrixXd X(el.n, dim);
+		for (int i = 0; i < el.n; ++i)
+			X.row(i) = el.geom[0].bases[i].global()[0].node.leftCols(dim);
+		const double volume = el.amips(Eigen::MatrixXd::Zero(el.n, dim)) / dim; // AMIPS at rest = dim |T|
+		for (int r = 0; r < 5; ++r)
+		{
+			Eigen::MatrixXd M(dim, dim);
+			do
+			{
+				for (int i = 0; i < dim; ++i)
+					for (int j = 0; j < dim; ++j)
+						M(i, j) = (i == j) + 0.4 * normal(rng);
+			} while (M.determinant() < 0.2);
+			Eigen::RowVectorXd t(dim);
+			for (int d = 0; d < dim; ++d)
+				t(d) = normal(rng);
+			const Eigen::MatrixXd U = (X * M.transpose()).rowwise() + t - X;
+			const double E = volume * M.squaredNorm() / std::pow(M.determinant(), 2. / dim);
+			CHECK(std::abs(el.energy(U) - E) <= 1e-10 * E);
+			CHECK(std::abs(jensen.energy(U) - E) <= 1e-10 * E);
+		}
+	}
+
+	SECTION("invariant under rigid motions and uniform scaling")
+	{
+		for (const Rest rest : rests(dim))
+		{
+			const OneElement el(dim, rest, p);
+			Eigen::MatrixXd X(el.n, dim);
+			for (int i = 0; i < el.n; ++i)
+				X.row(i) = el.geom[0].bases[i].global()[0].node.leftCols(dim);
+			for (int r = 0; r < 3; ++r)
+			{
+				CAPTURE(dim, rest_name(rest), r);
+				const Eigen::MatrixXd U = el.displacement(rng, 1e-2);
+				Eigen::MatrixXd A(dim, dim);
+				for (int i = 0; i < dim; ++i)
+					for (int j = 0; j < dim; ++j)
+						A(i, j) = normal(rng);
+				Eigen::HouseholderQR<Eigen::MatrixXd> qr(A);
+				Eigen::MatrixXd R = qr.householderQ();
+				if (R.determinant() < 0)
+					R.col(0) *= -1;
+				const double s = 0.5 + std::abs(normal(rng));
+				Eigen::RowVectorXd t(dim);
+				for (int d = 0; d < dim; ++d)
+					t(d) = normal(rng);
+				const Eigen::MatrixXd Y = X + U;
+				const Eigen::MatrixXd U2 = (s * Y * R.transpose()).rowwise() + t - X;
+				const double E = el.energy(U), E2 = el.energy(U2);
+				CHECK(std::abs(E - E2) <= 1e-9 * E);
+			}
+		}
+	}
+
+	SECTION("subdivision never increases the bound")
+	{
+		for (const Rest rest : rests(dim))
+		{
+			Params pr = p;
+			pr.refine = true;
+			pr.rel_tol = 0; // split every leaf
+			pr.max_depth = 2;
+			for (int r = 0; r < 3; ++r)
+			{
+				CAPTURE(dim, rest_name(rest), r);
+				OneElement el(dim, rest, pr);
+				const Eigen::MatrixXd U = el.displacement(rng, 1e-2);
+				const Eigen::VectorXd x = node_major(U), g = Eigen::VectorXd::Zero(x.size());
+				const json info = json::object();
+				const double amips = el.amips(U);
+				double previous = el.energy(U);
+				for (int level = 1; level <= 2; ++level)
+				{
+					const int before = el.form->n_leaves();
+					el.form->post_step(polysolve::nonlinear::PostStepData(level, info, x, g));
+					CHECK(el.form->n_leaves() > before);
+					const double E = el.energy(U);
+					CHECK(E <= previous * (1 + 1e-12));
+					CHECK(E >= amips * (1 - 1e-9));
+					previous = E;
+				}
+			}
+		}
+	}
+
+	SECTION("barrier: the bound blows up as a coefficient tends to zero")
+	{
+		for (const Rest rest : rests(dim))
+		{
+			const OneElement el(dim, rest, p);
+			const Eigen::MatrixXd D = el.displacement(rng, 1e-8); // smallest coefficient ~1e-8 of its rest value
+			CAPTURE(dim, rest_name(rest));
+			const double E_half = el.energy(0.5 * D);
+			const double E_near = el.energy(0.9999 * D);
+			const double E_nearer = el.energy(0.999999 * D);
+			REQUIRE(std::isfinite(E_half));
+			REQUIRE(std::isfinite(E_near));
+			REQUIRE(std::isfinite(E_nearer));
+			// the smallest coefficient goes from ~1/2 to ~1e-4 and ~1e-6 of its rest value
+			CHECK(E_near > E_half);
+			CHECK(E_nearer > E_near);
+			CHECK(E_nearer > 100 * E_half);
+		}
+	}
+}

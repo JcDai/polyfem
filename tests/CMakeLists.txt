@@ -5,6 +5,7 @@
 set(test_sources
   test_assembler.cpp
   test_bases.cpp
+  test_bernstein_validity.cpp
   test_clipping.cpp
   test_cmesh.cpp
   test_mesh3d_storage.cpp

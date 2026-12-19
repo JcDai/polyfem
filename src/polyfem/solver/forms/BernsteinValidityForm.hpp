@@ -46,11 +46,43 @@ namespace polyfem::solver
 	/// The Jensen bound is taken over the other coefficients with weights B_a / s,
 	/// s = sum of their B_a, which multiplies the integrand by s^(-1 - 2/dim);
 	/// det(W) / s stays bounded, as det W has the same zeros.
+	///
+	/// Two bounds share the trees, the certificate and the step limit (Params::bound):
+	/// - Bound::Jensen (default): Jensen's inequality on the integrand,
+	///   sum_s sum_a Q_a^s h(b_a^s) as above.
+	/// - Bound::Smooth: Cauchy-Schwarz first, then Jensen on det(F)^(-4/dim).
+	///   On a leaf, with the rest volume measure dV = det(W) dxi,
+	///   int |F|^2 det(F)^(-2/dim) dV <= sqrt(A S), A = int |F|^4 dV and
+	///   S = sum_a c_a b_a^(-4/dim), c_a = int_s B_a det(W)^(1 + 4/dim) dxi (times
+	///   s^(-1 - 4/dim) at a degenerate corner). On a straight element this is
+	///   |T| sqrt(<|F|^4> (1/n) sum_a (b_a / det W)^(-4/dim)). A depends on the
+	///   displacement only through F and S only through b, and sqrt(A S) is jointly
+	///   convex in (displacement, b): dropping the second derivatives of b from the
+	///   Hessian leaves a positive semidefinite matrix without an eigenvalue projection
+	///   (SmoothHessian::Semidefinite).
 	class BernsteinValidityForm : public Form
 	{
 	public:
+		/// The upper bound of AMIPS that is the energy (see the class comment).
+		enum class Bound
+		{
+			Jensen, ///< sum_a Q_a b_a^(-2/dim) per leaf
+			Smooth  ///< sqrt(A S) per leaf (Cauchy-Schwarz, then Jensen)
+		};
+
+		/// How the smooth bound makes its Hessian positive semidefinite (with project_hessian).
+		enum class SmoothHessian
+		{
+			Semidefinite, ///< drop the second derivatives of the coefficients: PSD by construction
+			Projected     ///< exact Hessian, projected to PSD per element
+		};
+
 		struct Params
 		{
+			/// The bound used as the energy.
+			Bound bound = Bound::Jensen;
+			/// Hessian of the smooth bound when project_hessian is set.
+			SmoothHessian smooth_hessian = SmoothHessian::Semidefinite;
 			/// Step margin: every coefficient stays >= tau times its value at the start of the step.
 			double tau = 0.1;
 			/// Deepest leaf the refinement after a step may create.
@@ -61,7 +93,8 @@ namespace polyfem::solver
 			double rel_tol = 0.02;
 			/// Refine after accepted steps.
 			bool refine = true;
-			/// Project each element's Hessian to PSD.
+			/// Make each element's Hessian PSD: projection for the Jensen bound, smooth_hessian for the
+			/// smooth bound. If false, the Hessian is exact.
 			bool project_hessian = true;
 			/// Quadrature order of the Jensen numerators (<= 0: exact for straight elements).
 			int quadrature_order = -1;
@@ -213,6 +246,8 @@ namespace polyfem::solver
 		std::vector<std::vector<int>> zero_sets_[2];
 		/// s^(-1 - 2/dim) at the quadrature points, [kind - 1][leaf vertex].
 		std::vector<Eigen::VectorXd> zero_quad_factor_[2];
+		/// s^(-1 - 4/dim) at the quadrature points (smooth bound), [kind - 1][leaf vertex].
+		std::vector<Eigen::VectorXd> zero_quad_factor_smooth_[2];
 		/// Structural zeros of a leaf (empty for most leaves).
 		const std::vector<int> &zero_set(const Leaf &leaf) const;
 		/// Smallest coefficient of a leaf, structural zeros left out.
@@ -272,6 +307,10 @@ namespace polyfem::solver
 		/// Jacobians, one per row (entry (i, d) at i * dim + d). Structural zeros are set to exactly 0.
 		Eigen::VectorXd leaf_coefficients(const Leaf &leaf, const Eigen::MatrixXd &Jc, RowMat *J = nullptr) const;
 		double element_min_coefficient(const int e, const Eigen::MatrixXd &U) const;
+		/// element_energy for Bound::Smooth (unscaled: no material, normalization or element weight).
+		double element_energy_smooth(const int e, const Eigen::MatrixXd &U, Eigen::VectorXd *grad, Eigen::MatrixXd *hess) const;
+		/// The smooth bound sqrt(A S) of one leaf, from the element's J coefficients Jc and the leaf's coefficients b.
+		double leaf_smooth_bound(const ElementData &ed, const Leaf &leaf, const Eigen::MatrixXd &Jc, const Eigen::VectorXd &b) const;
 		double element_max_step(const int e, const Eigen::MatrixXd &U0, const Eigen::MatrixXd &D) const;
 		/// Split the leaves of element e where the bound is loose (rel_tol). Returns the number of leaves split.
 		int refine_element(const int e, const Eigen::MatrixXd &U);

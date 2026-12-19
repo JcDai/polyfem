@@ -70,13 +70,15 @@ The material is a complete setup; `solver/advanced/bernstein_validity` only tune
 
 | Key | Default | Meaning |
 |---|---|---|
+| `bound` | `"jensen"` | The upper bound of AMIPS used as the energy. `jensen`: per leaf, sum_a Q_a h(b_a) (below). `smooth`: per leaf, sqrt(A S) with A = int \|F\|^4 dV and S = sum_a c_a b_a^(-4/dim), c_a = int B_a det(W)^(1 + 4/dim) (Cauchy-Schwarz, then Jensen on det(F)^(-4/dim)); on a straight element, \|T\| sqrt(<\|F\|^4> mean_a (b_a / det W)^(-4/dim)). Same certificate, step cap, refinement and degenerate corners. |
+| `smooth_hessian` | `"semidefinite"` | Hessian of the `smooth` bound with `project_hessian`: `semidefinite` drops the second derivatives of b (PSD by construction, as sqrt(A S) is jointly convex in the displacement and b; no eigenvalue projection), `projected` is the exact Hessian projected per element. |
 | `element_weight` | `"mean"` | `mean`: every element's bound is scaled by the mean rest volume instead of its own, so each element counts as much as one of mean size. This stiffens small elements; it is the fast setting (2–10× fewer iterations in 2D, and it is what made the 3D isolated-surface run converge). `volume`: the element's own volume, so the energy bounds AMIPS itself; slightly better fits, many more iterations. |
 | `tau` | `0.1` | Certified step margin: along a step, every coefficient stays ≥ tau × its value at the start. |
 | `certify_depth` | `16` | Deepest leaf the initial certification may create (the robocat warm start needs 16: 73 elements need up to 12249 leaves). |
 | `max_depth` | `3` | Deepest leaf created by refinement after accepted steps. |
 | `rel_tol` | `0.02` | Refinement: split a leaf where the bound exceeds a quadrature estimate of AMIPS by more than rel_tol × the element's energy. |
 | `refine` | `true` | Refine after accepted steps. |
-| `project_hessian` | `true` | Project each element's Hessian to PSD. |
+| `project_hessian` | `true` | Make each element's Hessian PSD (projection for `jensen`, `smooth_hessian` for `smooth`); `false` gives the exact Hessian. |
 | `quadrature_order` | `-1` | Quadrature order of the bound's numerators; ≤ 0 means exact on straight elements. |
 | `final_check` | `true` | When a solve finishes, cross-check the result with the conservative static check (MiSo, `utils::is_valid`) and log it. |
 | `diagnostics` | `false` | Constraint statistics, step-blocking analysis, and CSVs in the working directory (see Diagnostics). |

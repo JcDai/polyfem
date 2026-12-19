@@ -253,6 +253,7 @@ namespace polyfem::solver
 			{
 				zero_sets_[kind - 1].resize(dim_ + 1);
 				zero_quad_factor_[kind - 1].resize(dim_ + 1);
+				zero_quad_factor_smooth_[kind - 1].resize(dim_ + 1);
 				for (int v = 0; v <= dim_; ++v)
 				{
 					auto &Z = zero_sets_[kind - 1][v];
@@ -266,6 +267,7 @@ namespace polyfem::solver
 					for (const int m : Z)
 						s -= quad_B_.col(m);
 					zero_quad_factor_[kind - 1][v] = s.array().pow(-1 - 2. / dim_);
+					zero_quad_factor_smooth_[kind - 1][v] = s.array().pow(-1 - 4. / dim_);
 				}
 			}
 		}
@@ -321,15 +323,23 @@ namespace polyfem::solver
 			std::vector<std::string> desc;
 			for (const size_t i : {size_t(0), size_t(1), size_t(2), by_vol.size() / 20, by_vol.size() / 2})
 			{
+				if (i >= by_vol.size()) // meshes with fewer than 3 elements
+					continue;
 				const Eigen::VectorXd sv = shape(by_vol[i].second);
 				desc.push_back(fmt::format("{} (vol {:.2g}): sigma [{:.2g}]", by_vol[i].second, by_vol[i].first, fmt::join(sv.data(), sv.data() + sv.size(), ", ")));
 			}
 			logger().info("Bernstein validity form: {} elements below 1e-6 of the mean volume; rest Jacobian singular values: {}", n_tiny, fmt::join(desc, "; "));
 		}
 
-		logger().info("Bernstein validity form (Jensen bound of AMIPS, {}D): order {}, det J degree {} ({} coefficients per leaf), {} quadrature points, tau={} max_depth={} certify_depth={} rel_tol={} element_weight={}",
-					  dim_, order_, det_basis_.degree(), det_basis_.size(), quad_w_.size(),
-					  params_.tau, params_.max_depth, params_.certify_depth, params_.rel_tol, params_.mean_element_weight ? "mean" : "volume");
+		if (params_.bound == Bound::Jensen)
+			logger().info("Bernstein validity form (Jensen bound of AMIPS, {}D): order {}, det J degree {} ({} coefficients per leaf), {} quadrature points, tau={} max_depth={} certify_depth={} rel_tol={} element_weight={}",
+						  dim_, order_, det_basis_.degree(), det_basis_.size(), quad_w_.size(),
+						  params_.tau, params_.max_depth, params_.certify_depth, params_.rel_tol, params_.mean_element_weight ? "mean" : "volume");
+		else
+			logger().info("Bernstein validity form (smooth bound of AMIPS, {}D): order {}, det J degree {} ({} coefficients per leaf), {} quadrature points, tau={} max_depth={} certify_depth={} rel_tol={} element_weight={} hessian={}",
+						  dim_, order_, det_basis_.degree(), det_basis_.size(), quad_w_.size(),
+						  params_.tau, params_.max_depth, params_.certify_depth, params_.rel_tol, params_.mean_element_weight ? "mean" : "volume",
+						  !params_.project_hessian ? "exact" : (params_.smooth_hessian == SmoothHessian::Semidefinite ? "semidefinite" : "projected"));
 	}
 
 	void BernsteinValidityForm::set_constraint_info(const std::vector<int> &fixed_dofs,
@@ -876,6 +886,23 @@ namespace polyfem::solver
 
 	double BernsteinValidityForm::element_energy(const int e, const Eigen::MatrixXd &U, Eigen::VectorXd *grad, Eigen::MatrixXd *hess) const
 	{
+		if (params_.bound == Bound::Smooth)
+		{
+			double E = element_energy_smooth(e, U, grad, hess);
+			if (!std::isfinite(E))
+				return E;
+			const ElementData &ed = elements_[e];
+			const double s = ed.material_weight / ed.normalization * (params_.mean_element_weight ? mean_volume_ / ed.volume : 1.);
+			E *= s;
+			if (grad)
+				*grad *= s;
+			if (hess)
+				*hess *= s;
+			if (hess && params_.project_hessian && params_.smooth_hessian == SmoothHessian::Projected && hess->size() > 0 && !hess->isZero(0))
+				project_psd(*hess);
+			return E;
+		}
+
 		const ElementData &ed = elements_[e];
 		const int n = U.rows();
 		const int N = n * dim_;
@@ -1027,6 +1054,194 @@ namespace polyfem::solver
 		if (hess && params_.project_hessian && hess->size() > 0 && !hess->isZero(0))
 			project_psd(*hess);
 		return E;
+	}
+
+	double BernsteinValidityForm::element_energy_smooth(const int e, const Eigen::MatrixXd &U, Eigen::VectorXd *grad, Eigen::MatrixXd *hess) const
+	{
+		// Per leaf: E = sqrt(A S), A = sum_k wk T_k^2 (T = |F|^2, wk = quadrature weight times det W),
+		// S = sum_a c_a b_a^-r (r = 4 / dim). With p = grad A / A and q = grad S / S:
+		//   grad E = E / 2 (p + q),
+		//   hess E = E / 2 (hess A / A + hess S / S) - E / 4 (p - q) (p - q)^T,
+		//   hess S = DB^T diag(d2S / db2) DB + sum_a dS / db_a hess b_a.
+		// The semidefinite Hessian leaves out the last sum: what remains is the Hessian of the
+		// jointly convex function sqrt(A(x) S(b)) pulled back through x -> (x, b(x)).
+		const ElementData &ed = elements_[e];
+		const int n = U.rows();
+		const int N = n * dim_;
+		const bool derivs = grad || hess;
+		const bool coefficient_hessian = hess && !(params_.project_hessian && params_.smooth_hessian == SmoothHessian::Semidefinite);
+		if (grad)
+			grad->setZero(N);
+		if (hess)
+			hess->setZero(N, N);
+
+		double E = 0;
+		const auto &vinv = det_basis_.vinv();
+		const int nb = det_basis_.size();
+		const Eigen::MatrixXd Jc = jacobian_coefficients(ed, U);
+		const double r = 4. / dim_;
+		// x^-r and x^(1 + r), r = 4 / dim
+		const auto pow_mr = [&](const double x) { return dim_ == 3 ? 1. / (x * std::cbrt(x)) : 1. / (x * x); };
+		const auto pow_1r = [&](const double x) { return dim_ == 3 ? x * x * std::cbrt(x) : x * x * x; };
+		RowMat VJlat, GQbuf, GLbuf, DD, Gp(n, dim_), dTm(n, dim_), dTs;
+		Eigen::MatrixXd Jlbuf, Gs;
+		Eigen::VectorXd gA, gS;
+
+		for (const Leaf &leaf : ed.leaves)
+		{
+			const bool root = leaf.path.empty(); // S = identity
+			const bool lattice_grad = grad && !hess;
+			const Eigen::VectorXd b = leaf_coefficients(leaf, Jc, lattice_grad ? &VJlat : nullptr);
+			if (!(leaf_min(leaf, b) > 0))
+				return inf;
+			const auto &Z = zero_set(leaf);
+			const Eigen::VectorXd *zq = Z.empty() ? nullptr : &zero_quad_factor_smooth_[leaf.zero_kind - 1][leaf.zero_vertex];
+
+			if (!root)
+				Jlbuf = leaf.S * Jc;
+			const Eigen::MatrixXd &Jl = root ? Jc : Jlbuf; // J coefficients on the leaf
+			const RowMat VW = Bq_quad_ * (root ? ed.Wc : Eigen::MatrixXd(leaf.S * ed.Wc));
+			const RowMat VJ = Bq_quad_ * Jl;
+			const RowMat *GQ = &GQ_root_;
+			if (derivs && !root)
+			{
+				GQbuf = Bq_quad_ * (leaf.S * Gc_);
+				GQ = &GQbuf;
+			}
+			const int nq = VW.rows();
+
+			double A = 0;
+			Eigen::VectorXd cw(nq); // quadrature weights of the c_a: weight det(W)^(1 + r) s^(-1 - r)
+			if (derivs)
+				gA.setZero(N);
+			if (hess)
+			{
+				dTs.resize(nq, N);
+				Gs.resize(n, nq * dim_);
+			}
+			for (int k = 0; k < nq; ++k)
+			{
+				const Small Wk = small_at(VW.row(k).data(), dim_);
+				const double dW = det_small(Wk);
+				const Small Winv = cofactor_small(Wk).transpose() / dW;
+				const Small F = small_at(VJ.row(k).data(), dim_).lazyProduct(Winv);
+				const double T = F.squaredNorm();
+				const double wq = quad_w_(k) * leaf.volume_fraction;
+				const double wk = wq * dW;
+				A += wk * T * T;
+				cw(k) = wq * pow_1r(dW) * (zq ? (*zq)(k) : 1.);
+				if (!derivs)
+					continue;
+				const Eigen::Map<const RowMat> Gk(GQ->row(k).data(), n, dim_);
+				Gp.noalias() = Gk.lazyProduct(Winv); // physical gradients
+				dTm.noalias() = Gp.lazyProduct(F.transpose());
+				dTm *= 2; // dT = d|F|^2 / dU, node-major
+				const Eigen::Map<const Eigen::VectorXd> dT(dTm.data(), N);
+				gA.noalias() += (2 * wk * T) * dT;
+				if (hess)
+				{
+					// hess A = sum_k 2 wk (dT dT^T + T hess T), hess T = 2 Gp Gp^T in each component
+					dTs.row(k) = std::sqrt(2 * wk) * dT.transpose();
+					Gs.middleCols(k * dim_, dim_) = std::sqrt(4 * wk * T) * Gp;
+				}
+			}
+
+			const Eigen::VectorXd c = quad_B_.transpose() * cw;
+			double S = 0;
+			Eigen::VectorXd vS(nb), wS(nb); // dS / db, d2S / db2
+			for (int m = 0; m < nb; ++m)
+			{
+				if (!(b(m) > 0)) // a structural zero (every other coefficient is positive here)
+				{
+					vS(m) = wS(m) = 0;
+					continue;
+				}
+				const double h = pow_mr(b(m));
+				S += c(m) * h;
+				vS(m) = -r * c(m) * h / b(m);
+				wS(m) = r * (r + 1) * c(m) * h / (b(m) * b(m));
+			}
+			const double El = std::sqrt(A * S);
+			E += El;
+			if (!derivs)
+				continue;
+
+			if (lattice_grad)
+			{
+				// gradient only: grad S through the lattice values, d = det J at the lattice points, b = vinv d
+				const RowMat *GL = &GL_root_;
+				if (!root)
+				{
+					GLbuf = Bq_lat_ * (leaf.S * Gc_);
+					GL = &GLbuf;
+				}
+				DD.resize(nb, N);
+				for (int m = 0; m < nb; ++m)
+				{
+					const Eigen::Map<const RowMat> Gm(GL->row(m).data(), n, dim_);
+					Eigen::Map<RowMat> Dm(DD.row(m).data(), n, dim_);
+					Dm.noalias() = Gm.lazyProduct(cofactor_small(small_at(VJlat.row(m).data(), dim_)).transpose());
+				}
+				gS.noalias() = DD.transpose() * (vinv.transpose() * vS);
+				grad->noalias() += (0.5 * El) * (gA / A + gS / S);
+				continue;
+			}
+
+			// Hessian: gradients and second derivatives of b as products of Bernstein polynomials
+			const Eigen::MatrixXd DB = coefficient_gradients(Jl, root ? Gc_ : Eigen::MatrixXd(leaf.S * Gc_));
+			gS.noalias() = DB.transpose() * vS;
+			const Eigen::VectorXd p = gA / A, q = gS / S;
+			if (grad)
+				grad->noalias() += (0.5 * El) * (p + q);
+			if (hess)
+			{
+				Eigen::MatrixXd HA = dTs.transpose() * dTs; // sum_k 2 wk dT dT^T
+				const Eigen::MatrixXd GG = Gs * Gs.transpose(); // sum_k 4 wk T Gp Gp^T
+				for (int j = 0; j < n; ++j)
+					for (int l = 0; l < n; ++l)
+						for (int cc = 0; cc < dim_; ++cc)
+							HA(j * dim_ + cc, l * dim_ + cc) += GG(j, l);
+				const Eigen::MatrixXd HS = DB.transpose() * (wS.asDiagonal() * DB);
+				const Eigen::VectorXd w = p - q;
+				hess->noalias() += (0.5 * El / A) * HA;
+				hess->noalias() += (0.5 * El / S) * HS;
+				hess->noalias() -= (0.25 * El) * w * w.transpose();
+				if (coefficient_hessian)
+					add_coefficient_hessian(Jl, root ? Gbig_root_ : gradients_by_component(leaf.S * Gc_, dim_), ((0.5 * El / S) * vS).eval(), *hess);
+			}
+		}
+		return E;
+	}
+
+	double BernsteinValidityForm::leaf_smooth_bound(const ElementData &ed, const Leaf &leaf, const Eigen::MatrixXd &Jc, const Eigen::VectorXd &b) const
+	{
+		const double r = 4. / dim_;
+		const auto &Z = zero_set(leaf);
+		const Eigen::VectorXd *zq = Z.empty() ? nullptr : &zero_quad_factor_smooth_[leaf.zero_kind - 1][leaf.zero_vertex];
+		const RowMat VW = Bq_quad_ * (leaf.S * ed.Wc);
+		const RowMat VJ = Bq_quad_ * (leaf.S * Jc);
+		double A = 0;
+		Eigen::VectorXd cw(VW.rows());
+		for (int k = 0; k < VW.rows(); ++k)
+		{
+			const Small Wk = small_at(VW.row(k).data(), dim_);
+			const double dW = det_small(Wk);
+			const double T = small_at(VJ.row(k).data(), dim_).lazyProduct(cofactor_small(Wk).transpose() / dW).squaredNorm();
+			const double wq = quad_w_(k) * leaf.volume_fraction;
+			A += wq * dW * T * T;
+			cw(k) = wq * std::pow(dW, 1 + r) * (zq ? (*zq)(k) : 1.);
+		}
+		const Eigen::VectorXd c = quad_B_.transpose() * cw;
+		double S = 0;
+		for (int m = 0; m < b.size(); ++m)
+		{
+			if (std::find(Z.begin(), Z.end(), m) != Z.end())
+				continue;
+			if (!(b(m) > 0))
+				return inf;
+			S += c(m) * std::pow(b(m), -r);
+		}
+		return std::sqrt(A * S);
 	}
 
 	void BernsteinValidityForm::assert_initialized() const
@@ -1754,7 +1969,9 @@ namespace polyfem::solver
 			for (size_t l = 0; l < ed.leaves.size(); ++l)
 			{
 				const Leaf &leaf = ed.leaves[l];
-				Eigen::VectorXd h = leaf_coefficients(leaf, Jc).array().pow(-a);
+				const bool smooth = params_.bound == Bound::Smooth;
+				const Eigen::VectorXd bl = leaf_coefficients(leaf, Jc);
+				Eigen::VectorXd h = bl.array().pow(-a);
 				for (const int m : zero_set(leaf))
 					h(m) = 0;
 				const Eigen::VectorXd *zq = leaf.zero_vertex < 0 ? nullptr : &zero_quad_factor_[leaf.zero_kind - 1][leaf.zero_vertex];
@@ -1768,9 +1985,12 @@ namespace polyfem::solver
 					const double wk = quad_w_(k) * leaf.volume_fraction * std::pow(dW, 1 + a);
 					const double T = Jk.lazyProduct(cofactor_small(Wk).transpose() / dW).squaredNorm();
 					const double dJ = det_small(Jk);
-					bound += wk * (zq ? (*zq)(k) : 1.) * T * quad_B_.row(k).dot(h);
+					if (!smooth)
+						bound += wk * (zq ? (*zq)(k) : 1.) * T * quad_B_.row(k).dot(h);
 					quad += dJ > 0 ? wk * T * std::pow(dJ, -a) : inf;
 				}
+				if (smooth)
+					bound = leaf_smooth_bound(ed, leaf, Jc, bl);
 				gaps[l] = bound - quad;
 				Ee += quad;
 			}
