@@ -59,7 +59,9 @@ namespace polyfem::solver
 	///   displacement only through F and S only through b, and sqrt(A S) is jointly
 	///   convex in (displacement, b): dropping the second derivatives of b from the
 	///   Hessian leaves a positive semidefinite matrix without an eigenvalue projection
-	///   (SmoothHessian::Semidefinite).
+	///   (SmoothHessian::Semidefinite). That Hessian is cheaper but leaves out curvature
+	///   that matters near the barrier, where Newton can stall with it, so the default is
+	///   the exact Hessian projected per element (SmoothHessian::Projected).
 	class BernsteinValidityForm : public Form
 	{
 	public:
@@ -74,7 +76,7 @@ namespace polyfem::solver
 		enum class SmoothHessian
 		{
 			Semidefinite, ///< drop the second derivatives of the coefficients: PSD by construction
-			Projected     ///< exact Hessian, projected to PSD per element
+			Projected     ///< exact Hessian, projected to PSD per element (default)
 		};
 
 		struct Params
@@ -82,7 +84,7 @@ namespace polyfem::solver
 			/// The bound used as the energy.
 			Bound bound = Bound::Jensen;
 			/// Hessian of the smooth bound when project_hessian is set.
-			SmoothHessian smooth_hessian = SmoothHessian::Semidefinite;
+			SmoothHessian smooth_hessian = SmoothHessian::Projected;
 			/// Step margin: every coefficient stays >= tau times its value at the start of the step.
 			double tau = 0.1;
 			/// Deepest leaf the refinement after a step may create.

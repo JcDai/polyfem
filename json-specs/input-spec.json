@@ -1932,13 +1932,13 @@
     },
     {
         "pointer": "/solver/advanced/bernstein_validity/smooth_hessian",
-        "default": "semidefinite",
+        "default": "projected",
         "type": "string",
         "options": [
-            "semidefinite",
-            "projected"
+            "projected",
+            "semidefinite"
         ],
-        "doc": "Hessian of the \"smooth\" bound when project_hessian is true. \"semidefinite\": the exact Hessian without the second derivatives of the coefficients, positive semidefinite by construction (the bound is jointly convex in the displacement and the coefficients), no eigenvalue projection. \"projected\": the exact Hessian, projected to PSD per element. Ignored by the \"jensen\" bound."
+        "doc": "Hessian of the \"smooth\" bound when project_hessian is true. \"projected\" (default): the exact Hessian, projected to PSD per element. \"semidefinite\": the exact Hessian without the second derivatives of the coefficients, positive semidefinite by construction (the bound is jointly convex in the displacement and the coefficients), so no eigenvalue projection. It is cheaper per iteration, but it leaves out curvature that matters near the barrier, and Newton has stalled with it on a real input. Ignored by the \"jensen\" bound."
     },
     {
         "pointer": "/solver/advanced/bernstein_validity/tau",

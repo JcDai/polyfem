@@ -248,10 +248,10 @@ namespace polyfem::solver
 			if (bound != "jensen" && bound != "smooth")
 				log_and_throw_error("solver/advanced/bernstein_validity/bound must be \"jensen\" or \"smooth\", not {}", bound);
 			p.bound = bound == "smooth" ? BernsteinValidityForm::Bound::Smooth : BernsteinValidityForm::Bound::Jensen;
-			const std::string smooth_hessian = bv.value("smooth_hessian", std::string("semidefinite"));
+			const std::string smooth_hessian = bv.value("smooth_hessian", std::string("projected"));
 			if (smooth_hessian != "semidefinite" && smooth_hessian != "projected")
 				log_and_throw_error("solver/advanced/bernstein_validity/smooth_hessian must be \"semidefinite\" or \"projected\", not {}", smooth_hessian);
-			p.smooth_hessian = smooth_hessian == "projected" ? BernsteinValidityForm::SmoothHessian::Projected : BernsteinValidityForm::SmoothHessian::Semidefinite;
+			p.smooth_hessian = smooth_hessian == "semidefinite" ? BernsteinValidityForm::SmoothHessian::Semidefinite : BernsteinValidityForm::SmoothHessian::Projected;
 			bernstein_form = std::make_shared<BernsteinValidityForm>(n_bases, bases, geom_bases, assembler, is_volume, p);
 			forms.push_back(bernstein_form);
 
