@@ -20,6 +20,7 @@
 #include <polyfem/io/SolverCSVWriter.hpp>
 
 #include <polyfem/solver/ALSolver.hpp>
+#include <polyfem/solver/forms/QuadraticPenaltyForm.hpp>
 #include <polyfem/solver/forms/BernsteinValidityForm.hpp>
 #include <polyfem/solver/forms/InversionCheckForm.hpp>
 #include <polyfem/solver/NLProblem.hpp>
@@ -1547,6 +1548,19 @@ namespace polyfem::varform
 
 		al_solver.solve_reduced(nl_problem, sol,
 								args["solver"]["nonlinear"], args["solver"]["linear"], units.characteristic_length());
+
+		for (const auto &form : nl_problem.forms())
+		{
+			const auto q = std::dynamic_pointer_cast<solver::QuadraticPenaltyForm>(form);
+			if (q && q->enabled() && q->incremental_fitting())
+			{
+				auto &info = stats.solver_info.back()["info"];
+				info["iterations"] = q->fitting_steps();
+				info["max_fitting_distance"] = q->fitting_distance();
+				info["fitting_tolerance"] = q->fitting_tolerance();
+				info["fitting_weight"] = q->penalty_weight();
+			}
+		}
 
 		if (args["space"]["advanced"]["count_flipped_els_continuous"])
 		{
