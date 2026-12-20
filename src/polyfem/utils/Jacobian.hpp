@@ -311,6 +311,23 @@ namespace polyfem::utils
 		const Eigen::MatrixXd *rest = nullptr,
 		const DegenerateMesh *degenerate = nullptr);
 
+	/// @brief Whether is_valid() and max_time_step() can check these elements:
+	/// triangles of order 1-4 and tetrahedra of order 1-3, the order being
+	/// max(displacement, geometry), in a build with MiSo.
+	bool conservative_check_supported(
+		const int dim,
+		const std::vector<basis::ElementBases> &bases,
+		const std::vector<basis::ElementBases> &gbases);
+
+	/// @brief Throw unless conservative_check_supported(), with the message the
+	/// checks give. Call it when setting up a solve: thrown inside the solve,
+	/// the same error looks like a failed step, and the augmented Lagrangian
+	/// loop retries forever.
+	void check_conservative_support(
+		const int dim,
+		const std::vector<basis::ElementBases> &bases,
+		const std::vector<basis::ElementBases> &gbases);
+
 	enum class StaticJacobianStatus
 	{
 		Valid,

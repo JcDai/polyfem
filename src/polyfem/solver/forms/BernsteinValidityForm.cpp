@@ -1,5 +1,6 @@
 #include "BernsteinValidityForm.hpp"
 
+#include <polyfem/quadrature/ConicalProductQuadrature.hpp>
 #include <polyfem/quadrature/TetQuadrature.hpp>
 #include <polyfem/quadrature/TriQuadrature.hpp>
 #include <polyfem/utils/Logger.hpp>
@@ -224,15 +225,30 @@ namespace polyfem::solver
 				}
 		}
 
-		// Quadrature for the volumes and for the Jensen numerators.
+		// Quadrature for the volumes and for the Jensen numerators. The weights must
+		// be positive: the Jensen bound needs every numerator Q_a >= 0, which
+		// negative weights guarantee only where the quadrature is exact (straight
+		// elements), and the Hessian factors sqrt(2 w_k h_k). Polyfem's rules stop
+		// at order 15, whose tet rule (Grundmann-Moller) has negative weights; the
+		// conical product rule covers those cases.
 		const int qorder = params_.quadrature_order > 0
 							   ? params_.quadrature_order
 							   : std::max((dim_ + 2) * q, 1);
 		quadrature::Quadrature quad;
-		if (dim_ == 3)
-			quadrature::TetQuadrature().get_quadrature(std::min(qorder, 15), quad);
-		else
-			quadrature::TriQuadrature().get_quadrature(std::min(qorder, 15), quad);
+		if (qorder <= 15)
+		{
+			if (dim_ == 3)
+				quadrature::TetQuadrature().get_quadrature(qorder, quad);
+			else
+				quadrature::TriQuadrature().get_quadrature(qorder, quad);
+		}
+		if (qorder > 15 || !(quad.weights.array() > 0).all())
+		{
+			quadrature::conical_product_quadrature(dim_, qorder, quad);
+			logger().debug("Bernstein validity form: conical product quadrature of order {} ({} points)", qorder, quad.weights.size());
+		}
+		if (!(quad.weights.array() > 0).all())
+			log_and_throw_error("Bernstein validity form: the quadrature rule of order {} has non-positive weights; the Jensen bound requires positive weights", qorder);
 		quad_w_ = quad.weights;
 		ref_volume_ = quad.weights.sum();
 		const Eigen::MatrixXd quad_bary = to_barycentric(quad.points);
@@ -345,6 +361,13 @@ namespace polyfem::solver
 				desc.push_back(fmt::format("{} (vol {:.2g}): sigma [{:.2g}]", by_vol[i].second, by_vol[i].first, fmt::join(sv.data(), sv.data() + sv.size(), ", ")));
 			}
 			logger().info("Bernstein validity form: {} elements below 1e-6 of the mean volume; rest Jacobian singular values: {}", n_tiny, fmt::join(desc, "; "));
+		}
+
+		if (params_.final_check && !utils::conservative_check_supported(dim_, bases_, geom_bases_))
+		{
+			// final_check only reports; without a conservative check for these elements it would throw at the end of the solve
+			logger().warn("Bernstein validity form: no conservative check for {}D elements of order {}; final_check skipped (the certificate still holds)", dim_, order_);
+			params_.final_check = false;
 		}
 
 		if (!amips)
@@ -1629,8 +1652,12 @@ namespace polyfem::solver
 					  worst_leaf, deepest_bad, ed.leaves.size(), smin, argmin);
 	}
 
-	void BernsteinValidityForm::self_test(const Eigen::VectorXd &x)
+	BernsteinValidityForm::SelfTestResult BernsteinValidityForm::self_test(const Eigen::VectorXd &x)
 	{
+		SelfTestResult result;
+		// min and max that keep a NaN, so that it fails the result instead of vanishing
+		const auto nan_min = [](const double a, const double b) { return std::isnan(a) || std::isnan(b) ? NAN : std::min(a, b); };
+		const auto nan_max = [](const double a, const double b) { return std::isnan(a) || std::isnan(b) ? NAN : std::max(a, b); };
 		std::mt19937 rng(1234);
 		std::uniform_real_distribution<double> uni(0., 1.);
 		std::normal_distribution<double> normal(0., 1.);
@@ -1662,6 +1689,7 @@ namespace polyfem::solver
 				}
 		for (const int e : test)
 			logger().info("self-test: element {} min b/J0 {:g}, {} leaves", e, element_min_coefficient(e, local_displacement(e, x)), elements_[e].leaves.size());
+		result.n_elements = test.size();
 
 		const bool proj = params_.project_hessian;
 		params_.project_hessian = false;
@@ -1734,6 +1762,7 @@ namespace polyfem::solver
 			Eigen::MatrixXd H0;
 			const double E0 = element_energy(e, U, &g0, &H0);
 			const Eigen::VectorXd dv = node_major(dU);
+			double best_g = inf, best_h = inf; // best over the step sizes (truncation vs roundoff)
 			for (double hstep : {1e-2, 1e-3, 1e-4})
 			{
 				const double Ep = element_energy(e, U + hstep * dU, &gp, nullptr);
@@ -1742,9 +1771,15 @@ namespace polyfem::solver
 				const double an_g = g0.dot(dv);
 				const Eigen::VectorXd fdh = (gp - gm) / (2 * hstep);
 				const Eigen::VectorXd anh = H0 * dv;
+				const double rel_g = std::abs(fd_g - an_g) / (std::abs(an_g) + 1e-300);
+				const double rel_h = (fdh - anh).norm() / (anh.norm() + 1e-300);
+				best_g = nan_min(best_g, rel_g);
+				best_h = nan_min(best_h, rel_h);
 				logger().info("self-test: element {} h {:g}: E {:.10g}, dE fd {:.10g} an {:.10g} (rel {:.2e}); |Hd fd - Hd| / |Hd| = {:.2e} (|Hd| {:.3e})",
-							  e, hstep, E0, fd_g, an_g, std::abs(fd_g - an_g) / (std::abs(an_g) + 1e-300), (fdh - anh).norm() / (anh.norm() + 1e-300), anh.norm());
+							  e, hstep, E0, fd_g, an_g, rel_g, rel_h, anh.norm());
 			}
+			result.gradient_rel = nan_max(result.gradient_rel, best_g);
+			result.hessian_rel = nan_max(result.hessian_rel, best_h);
 
 			// 3. certified step along a random direction scaled to invert
 			Eigen::MatrixXd D(n, dim_);
@@ -1762,13 +1797,16 @@ namespace polyfem::solver
 				{
 					const double tk = std::min(t, 1.) * k / 50.;
 					const Eigen::VectorXd bt = leaf_coefficients(leaf, jacobian_coefficients(ed, U + tk * D));
-					worst_ratio = std::min(worst_ratio, leaf_min(leaf, bt.cwiseQuotient(params_.tau * b0)));
+					worst_ratio = nan_min(worst_ratio, leaf_min(leaf, bt.cwiseQuotient(params_.tau * b0)));
 				}
 				if (std::isfinite(t) && t <= 1)
 					at_t = std::min(at_t, leaf_min(leaf, leaf_coefficients(leaf, jacobian_coefficients(ed, U + t * D)).cwiseQuotient(params_.tau * b0)));
 			}
 			logger().info("self-test: element {} ({} leaves) exact err {:.2e} (rel {:.2e}), lower bound {}; certified step {:g}: min b(t)/(tau b0) on [0,t] = {:.6f}, at t = {:.6f}",
 						  e, ed.leaves.size(), err_exact, err_exact / (scale + 1e-300), lower_ok ? "ok" : "VIOLATED", t, worst_ratio, at_t);
+			result.exact_rel = nan_max(result.exact_rel, err_exact / (scale + 1e-300));
+			result.lower_bound_ok = result.lower_bound_ok && lower_ok;
+			result.step_margin = nan_min(result.step_margin, worst_ratio);
 
 			// 4. Jensen bound >= AMIPS by fine quadrature (each leaf split twice, order 10);
 			// other bounds (subclasses) are checked by the unit tests
@@ -1812,6 +1850,7 @@ namespace polyfem::solver
 				fine *= ed.material_weight / ed.normalization * (params_.mean_element_weight ? mean_volume_ / ed.volume : 1.);
 				logger().info("self-test: element {} Jensen bound {:.10g} vs fine-quadrature AMIPS {:.10g} (gap {:.3e}, {})",
 							  e, E0, fine, (E0 - fine) / fine, E0 >= fine * (1 - 1e-8) ? "ok" : "VIOLATED");
+				result.jensen_ok = result.jensen_ok && E0 >= fine * (1 - 1e-8);
 			}
 		}
 		params_.project_hessian = proj;
@@ -1824,7 +1863,9 @@ namespace polyfem::solver
 			const double d = (H1 - H2).norm(), n2 = H2.norm();
 			logger().info("self-test: Hessian assembly: |H - H_triplets| / |H_triplets| = {:.2e} ({} vs {} nonzeros, |H| {:.3e}), {}",
 						  d / (n2 + 1e-300), H1.nonZeros(), H2.nonZeros(), n2, d <= 1e-12 * n2 ? "ok" : "DIFFERENT");
+			result.assembly_rel = d / (n2 + 1e-300);
 		}
+		return result;
 	}
 
 	int BernsteinValidityForm::n_leaves() const
