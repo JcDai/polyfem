@@ -999,12 +999,13 @@ namespace polyfem::varform
 		const ElementInversionCheck check_inversion = args["solver"]["advanced"]["check_inversion"];
 		if (args["solver"]["advanced"]["bernstein_validity"].is_object() && args["solver"]["advanced"]["bernstein_validity"].value("enabled", false))
 			log_and_throw_error("solver/advanced/bernstein_validity/enabled is gone: choose the Jensen bound with the material type \"JensenAMIPS\" (AMIPS with power 1 on the rest pose)");
-		// Mixed with other types, the materials become MultiModels, which would
-		// evaluate JensenAMIPS pointwise as plain AMIPS: the bound covers every element or none.
-		if (primary_assembler_->name() != "JensenAMIPS")
-			for (const json &m : utils::json_as_array(args["materials"]))
-				if (m.is_object() && m.value("type", std::string()) == "JensenAMIPS")
-					log_and_throw_error("JensenAMIPS cannot be mixed with other material types (the Jensen bound replaces the elastic energy on every element)");
+		// Mixed with other types, the materials become MultiModels, which would evaluate
+		// JensenAMIPS (JensenIsometric) pointwise: the bound covers every element or none.
+		for (const std::string bernstein : {"JensenAMIPS", "JensenIsometric"})
+			if (primary_assembler_->name() != bernstein)
+				for (const json &m : utils::json_as_array(args["materials"]))
+					if (m.is_object() && m.value("type", std::string()) == bernstein)
+						log_and_throw_error("{} cannot be mixed with other material types (its bound replaces the elastic energy on every element)", bernstein);
 
 		forms = solve_data_.init_forms(
 			// General
@@ -1081,7 +1082,7 @@ namespace polyfem::varform
 			args["boundary_conditions"]["periodic"], /*fe_space_id=*/-1);
 
 		const std::string degenerate_file = args["solver"]["advanced"].value("degenerate_edges", std::string());
-		// The Jensen bound (JensenAMIPS) needs the degenerate corners whatever check_inversion is.
+		// The Bernstein bounds (JensenAMIPS, JensenIsometric) need the degenerate corners whatever check_inversion is.
 		const bool jensen = solve_data_.bernstein_form != nullptr;
 		if (!degenerate_file.empty() && (is_conservative(check_inversion) || jensen))
 		{

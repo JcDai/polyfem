@@ -50,6 +50,7 @@ namespace polyfem::varform
 				   || formulation == "ActiveFiber"
 				   || formulation == "AMIPS"
 				   || formulation == "JensenAMIPS"
+				   || formulation == "JensenIsometric"
 				   || formulation == "FixedCorotational";
 		}
 

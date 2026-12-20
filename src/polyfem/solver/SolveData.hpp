@@ -79,7 +79,7 @@ namespace polyfem::solver
 			const unsigned conservative_max_iter,
 			/// solver/advanced/bernstein_validity: settings of the Jensen bound
 			/// (BernsteinValidityForm), which replaces the elastic form when the
-			/// assembler is the JensenAMIPS material
+			/// assembler is the JensenAMIPS or JensenIsometric material
 			const json &bernstein_validity,
 
 			// Body form
@@ -187,7 +187,7 @@ namespace polyfem::solver
 		std::vector<std::pair<std::string, std::shared_ptr<solver::Form>>> named_forms() const;
 
 		/// The form of the elastic energy: elastic_form, or bernstein_form with the
-		/// JensenAMIPS material. Null if there is none.
+		/// JensenAMIPS or JensenIsometric material. Null if there is none.
 		const solver::Form *elastic_energy_form() const;
 
 	public:
@@ -201,7 +201,8 @@ namespace polyfem::solver
 		std::shared_ptr<solver::ContactForm> contact_form;
 		std::shared_ptr<solver::ElasticForm> damping_form;
 		std::shared_ptr<solver::ElasticForm> elastic_form;
-		/// The Jensen bound of AMIPS (JensenAMIPS material), in place of elastic_form.
+		/// The Jensen bound of AMIPS (JensenAMIPS material) or of the isometric energy
+		/// (JensenIsometric, a BernsteinIsometricForm), in place of elastic_form.
 		std::shared_ptr<solver::BernsteinValidityForm> bernstein_form;
 		/// check_inversion for bernstein_form (none if Discrete).
 		std::shared_ptr<solver::InversionCheckForm> inversion_check_form;

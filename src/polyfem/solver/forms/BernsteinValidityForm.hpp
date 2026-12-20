@@ -62,6 +62,10 @@ namespace polyfem::solver
 	///   (SmoothHessian::Semidefinite). That Hessian is cheaper but leaves out curvature
 	///   that matters near the barrier, where Newton can stall with it, so the default is
 	///   the exact Hessian projected per element (SmoothHessian::Projected).
+	///
+	/// Subclasses replace the energy by another bound on the same trees, certificate
+	/// and step limit through two virtual functions: element_energy() and leaf_gap()
+	/// (the refinement measure). BernsteinIsometricForm is one.
 	class BernsteinValidityForm : public Form
 	{
 	public:
@@ -151,18 +155,27 @@ namespace polyfem::solver
 		void self_test(const Eigen::VectorXd &x);
 
 		// ---- per-element evaluation, exposed for testing
-		/// Energy, gradient (local dofs, node-major) and Hessian of element e.
-		double element_energy(const int e, const Eigen::MatrixXd &U, Eigen::VectorXd *grad, Eigen::MatrixXd *hess) const;
+		/// Energy, gradient (local dofs, node-major) and Hessian of element e; infinite if a leaf
+		/// is not certified. Overridden by subclasses with another bound.
+		virtual double element_energy(const int e, const Eigen::MatrixXd &U, Eigen::VectorXd *grad, Eigen::MatrixXd *hess) const;
 		/// Local displacement (n_basis x dim) of element e.
 		Eigen::MatrixXd local_displacement(const int e, const Eigen::VectorXd &x) const;
 
 	protected:
+		/// For subclasses: @p material is the only material type accepted (the public constructor's is JensenAMIPS).
+		BernsteinValidityForm(const int n_bases,
+							  std::vector<basis::ElementBases> &bases,
+							  const std::vector<basis::ElementBases> &geom_bases,
+							  const assembler::Assembler &assembler,
+							  const bool is_volume,
+							  const Params &params,
+							  const std::string &material);
+
 		double value_unweighted(const Eigen::VectorXd &x) const override;
 		Eigen::VectorXd value_per_element_unweighted(const Eigen::VectorXd &x) const override;
 		void first_derivative_unweighted(const Eigen::VectorXd &x, Eigen::VectorXd &gradv) const override;
 		void second_derivative_unweighted(const Eigen::VectorXd &x, StiffnessMatrix &hessian) const override;
 
-	private:
 		using Path = std::vector<int>;
 		using RowMat = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 
@@ -314,6 +327,10 @@ namespace polyfem::solver
 		/// The smooth bound sqrt(A S) of one leaf, from the element's J coefficients Jc and the leaf's coefficients b.
 		double leaf_smooth_bound(const ElementData &ed, const Leaf &leaf, const Eigen::MatrixXd &Jc, const Eigen::VectorXd &b) const;
 		double element_max_step(const int e, const Eigen::MatrixXd &U0, const Eigen::MatrixXd &D) const;
+		/// Refinement measure of one leaf, from the element's J coefficients Jc: returns the bound on the
+		/// leaf minus a quadrature estimate of the energy it bounds, and sets @p estimate to that estimate.
+		/// Overridden by subclasses with another bound.
+		virtual double leaf_gap(const ElementData &ed, const Leaf &leaf, const Eigen::MatrixXd &Jc, double &estimate) const;
 		/// Split the leaves of element e where the bound is loose (rel_tol). Returns the number of leaves split.
 		int refine_element(const int e, const Eigen::MatrixXd &U);
 		void diagnose(const int e, const Eigen::MatrixXd &U) const;

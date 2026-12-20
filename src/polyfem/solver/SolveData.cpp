@@ -14,6 +14,7 @@
 #include <polyfem/solver/forms/PeriodicContactForm.hpp>
 #include <polyfem/solver/forms/ElasticForm.hpp>
 #include <polyfem/solver/forms/BernsteinValidityForm.hpp>
+#include <polyfem/solver/forms/BernsteinIsometricForm.hpp>
 #include <polyfem/solver/forms/InversionCheckForm.hpp>
 #include <polyfem/utils/Experiments.hpp>
 #include <polyfem/solver/forms/FrictionForm.hpp>
@@ -217,7 +218,7 @@ namespace polyfem::solver
 		bernstein_form = nullptr;
 		inversion_check_form = nullptr;
 		degenerate_mesh = nullptr;
-		if (assembler.name() != "JensenAMIPS")
+		if (assembler.name() != "JensenAMIPS" && assembler.name() != "JensenIsometric")
 		{
 			elastic_form = std::make_shared<ElasticForm>(
 				n_bases, bases, geom_bases, assembler, ass_vals_cache,
@@ -228,7 +229,8 @@ namespace polyfem::solver
 		{
 			// The JensenAMIPS material: AMIPS's Jensen upper bound on the Bernstein
 			// coefficients of det J (BernsteinValidityForm) is the elastic energy,
-			// and its certificate caps the line search step.
+			// and its certificate caps the line search step. The JensenIsometric
+			// material: the same with the isometric energy (BernsteinIsometricForm).
 			const json bv = bernstein_validity.is_object() ? bernstein_validity : json::object();
 			BernsteinValidityForm::Params p;
 			p.tau = bv.value("tau", p.tau);
@@ -252,7 +254,15 @@ namespace polyfem::solver
 			if (smooth_hessian != "semidefinite" && smooth_hessian != "projected")
 				log_and_throw_error("solver/advanced/bernstein_validity/smooth_hessian must be \"semidefinite\" or \"projected\", not {}", smooth_hessian);
 			p.smooth_hessian = smooth_hessian == "semidefinite" ? BernsteinValidityForm::SmoothHessian::Semidefinite : BernsteinValidityForm::SmoothHessian::Projected;
-			bernstein_form = std::make_shared<BernsteinValidityForm>(n_bases, bases, geom_bases, assembler, is_volume, p);
+			const std::string isometric_hessian = bv.value("isometric_hessian", std::string("projected"));
+			if (isometric_hessian != "semidefinite" && isometric_hessian != "projected")
+				log_and_throw_error("solver/advanced/bernstein_validity/isometric_hessian must be \"semidefinite\" or \"projected\", not {}", isometric_hessian);
+			if (assembler.name() == "JensenIsometric")
+				bernstein_form = std::make_shared<BernsteinIsometricForm>(
+					n_bases, bases, geom_bases, assembler, is_volume, p,
+					isometric_hessian == "semidefinite" ? BernsteinIsometricForm::Hessian::Semidefinite : BernsteinIsometricForm::Hessian::Projected);
+			else
+				bernstein_form = std::make_shared<BernsteinValidityForm>(n_bases, bases, geom_bases, assembler, is_volume, p);
 			forms.push_back(bernstein_form);
 
 			// check_inversion on top of the certificate, from a form of its own: the
@@ -263,7 +273,7 @@ namespace polyfem::solver
 					n_bases, bases, geom_bases, is_volume, check_inversion, jacobian_threshold, conservative_max_iter);
 				forms.push_back(inversion_check_form);
 			}
-			logger().info("JensenAMIPS: line-search inversion check {}", json(check_inversion).get<std::string>());
+			logger().info("{}: line-search inversion check {}", assembler.name(), json(check_inversion).get<std::string>());
 		}
 
 		if (rhs_assembler != nullptr)

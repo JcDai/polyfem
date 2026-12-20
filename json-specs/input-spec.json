@@ -1901,6 +1901,7 @@
             "enabled",
             "bound",
             "smooth_hessian",
+            "isometric_hessian",
             "tau",
             "max_depth",
             "certify_depth",
@@ -1912,7 +1913,7 @@
             "element_weight",
             "diagnostics"
         ],
-        "doc": "Settings of the upper bound of AMIPS on the Bernstein coefficients of det J (solver::BernsteinValidityForm; the Jensen bound by default, see bound), used when the material is \"JensenAMIPS\": the bound is the energy, the coefficients of every element are certified positive (no inversion anywhere in the element), and they cap each line-search step. The defaults are a complete setup. solver/advanced/check_inversion still applies on top of the certificate."
+        "doc": "Settings of the upper bound of AMIPS on the Bernstein coefficients of det J (solver::BernsteinValidityForm; the Jensen bound by default, see bound), used when the material is \"JensenAMIPS\", and of the isometric energy when it is \"JensenIsometric\": the bound is the energy, the coefficients of every element are certified positive (no inversion anywhere in the element), and they cap each line-search step. The defaults are a complete setup. solver/advanced/check_inversion still applies on top of the certificate."
     },
     {
         "pointer": "/solver/advanced/bernstein_validity/enabled",
@@ -1928,7 +1929,7 @@
             "jensen",
             "smooth"
         ],
-        "doc": "The upper bound of AMIPS used as the energy. \"jensen\": Jensen's inequality on the Bernstein coefficients b of det J inside the integral, sum_a b_a^(-2/dim) int B_a |F|^2 det(W)^(1 + 2/dim) per leaf. \"smooth\": Cauchy-Schwarz, then Jensen on det(F)^(-4/dim): sqrt(A S) per leaf, A = int |F|^4 dV and S = sum_a c_a b_a^(-4/dim), c_a = int B_a det(W)^(1 + 4/dim) (on a straight element, |T| sqrt(<|F|^4> mean_a (b_a / det W)^(-4/dim))). Both are infinite unless every coefficient is positive and share the certificate, the certified step and the refinement."
+        "doc": "The upper bound of AMIPS used as the energy. \"jensen\": Jensen's inequality on the Bernstein coefficients b of det J inside the integral, sum_a b_a^(-2/dim) int B_a |F|^2 det(W)^(1 + 2/dim) per leaf. \"smooth\": Cauchy-Schwarz, then Jensen on det(F)^(-4/dim): sqrt(A S) per leaf, A = int |F|^4 dV and S = sum_a c_a b_a^(-4/dim), c_a = int B_a det(W)^(1 + 4/dim) (on a straight element, |T| sqrt(<|F|^4> mean_a (b_a / det W)^(-4/dim))). Both are infinite unless every coefficient is positive and share the certificate, the certified step and the refinement. JensenAMIPS only: with JensenIsometric it must be \"jensen\"."
     },
     {
         "pointer": "/solver/advanced/bernstein_validity/smooth_hessian",
@@ -1939,6 +1940,16 @@
             "semidefinite"
         ],
         "doc": "Hessian of the \"smooth\" bound when project_hessian is true. \"projected\" (default): the exact Hessian, projected to PSD per element. \"semidefinite\": the exact Hessian without the second derivatives of the coefficients, positive semidefinite by construction (the bound is jointly convex in the displacement and the coefficients), so no eigenvalue projection. It is cheaper per iteration, but it leaves out curvature that matters near the barrier, and Newton has stalled with it on a real input. Ignored by the \"jensen\" bound."
+    },
+    {
+        "pointer": "/solver/advanced/bernstein_validity/isometric_hessian",
+        "default": "projected",
+        "type": "string",
+        "options": [
+            "projected",
+            "semidefinite"
+        ],
+        "doc": "Hessian of the isometric bound (material \"JensenIsometric\") when project_hessian is true. \"projected\" (default): the exact Hessian, projected to PSD per element. \"semidefinite\": the exact Hessian without the second derivatives of the coefficients of det J, positive semidefinite by construction (the bound is convex in the displacement and the coefficients), so no eigenvalue projection. Ignored by \"JensenAMIPS\"."
     },
     {
         "pointer": "/solver/advanced/bernstein_validity/tau",

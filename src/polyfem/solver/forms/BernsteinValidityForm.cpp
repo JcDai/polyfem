@@ -144,6 +144,17 @@ namespace polyfem::solver
 												 const assembler::Assembler &assembler,
 												 const bool is_volume,
 												 const Params &params)
+		: BernsteinValidityForm(n_bases, bases, geom_bases, assembler, is_volume, params, "JensenAMIPS")
+	{
+	}
+
+	BernsteinValidityForm::BernsteinValidityForm(const int n_bases,
+												 std::vector<basis::ElementBases> &bases,
+												 const std::vector<basis::ElementBases> &geom_bases,
+												 const assembler::Assembler &assembler,
+												 const bool is_volume,
+												 const Params &params,
+												 const std::string &material)
 		: n_bases_(n_bases),
 		  bases_(bases),
 		  geom_bases_(geom_bases),
@@ -272,22 +283,27 @@ namespace polyfem::solver
 			}
 		}
 
-		// Material parameters (the Jensen bound reimplements AMIPS).
+		// Material parameters (the Jensen bound reimplements AMIPS; a subclass may
+		// reimplement another material, which sets its own normalization).
 		elements_.resize(bases_.size());
+		const bool amips = material == "JensenAMIPS";
 		{
-			if (assembler_.name() != "JensenAMIPS")
-				log_and_throw_error("Jensen bound: the material must be JensenAMIPS, not {}", assembler_.name());
+			if (assembler_.name() != material)
+				log_and_throw_error("{}: the material must be {}, not {}", amips ? "Jensen bound" : "Bernstein validity form", material, assembler_.name());
 			const auto par = assembler_.parameters();
 			for (size_t e = 0; e < bases_.size(); ++e)
 			{
 				const RowVectorNd p = geom_bases_[e].bases.front().global().front().node;
 				const RowVectorNd uv = RowVectorNd::Zero(dim_);
-				const double power = par.at("power")(uv, p, 0, e);
-				const double use_rest = par.at("use_rest_pose")(uv, p, 0, e);
-				if (power != 1)
-					log_and_throw_error("Jensen bound: AMIPS power {} is not supported (only 1)", power);
-				if (use_rest == 0)
-					log_and_throw_error("Jensen bound: AMIPS without use_rest_pose is not supported");
+				if (amips)
+				{
+					const double power = par.at("power")(uv, p, 0, e);
+					const double use_rest = par.at("use_rest_pose")(uv, p, 0, e);
+					if (power != 1)
+						log_and_throw_error("Jensen bound: AMIPS power {} is not supported (only 1)", power);
+					if (use_rest == 0)
+						log_and_throw_error("Jensen bound: AMIPS without use_rest_pose is not supported");
+				}
 				elements_[e].material_weight = par.at("weight")(uv, p, 0, e);
 				elements_[e].normalization = par.at("normalized")(uv, p, 0, e) != 0 ? dim_ : 1;
 			}
@@ -331,6 +347,8 @@ namespace polyfem::solver
 			logger().info("Bernstein validity form: {} elements below 1e-6 of the mean volume; rest Jacobian singular values: {}", n_tiny, fmt::join(desc, "; "));
 		}
 
+		if (!amips)
+			return; // a subclass logs its own settings
 		if (params_.bound == Bound::Jensen)
 			logger().info("Bernstein validity form (Jensen bound of AMIPS, {}D): order {}, det J degree {} ({} coefficients per leaf), {} quadrature points, tau={} max_depth={} certify_depth={} rel_tol={} element_weight={}",
 						  dim_, order_, det_basis_.degree(), det_basis_.size(), quad_w_.size(),
@@ -1752,7 +1770,9 @@ namespace polyfem::solver
 			logger().info("self-test: element {} ({} leaves) exact err {:.2e} (rel {:.2e}), lower bound {}; certified step {:g}: min b(t)/(tau b0) on [0,t] = {:.6f}, at t = {:.6f}",
 						  e, ed.leaves.size(), err_exact, err_exact / (scale + 1e-300), lower_ok ? "ok" : "VIOLATED", t, worst_ratio, at_t);
 
-			// 4. Jensen bound >= AMIPS by fine quadrature (each leaf split twice, order 10)
+			// 4. Jensen bound >= AMIPS by fine quadrature (each leaf split twice, order 10);
+			// other bounds (subclasses) are checked by the unit tests
+			if (assembler_.name() == "JensenAMIPS")
 			{
 				quadrature::Quadrature fq;
 				if (dim_ == 3)
@@ -1955,45 +1975,50 @@ namespace polyfem::solver
 		return step;
 	}
 
+	double BernsteinValidityForm::leaf_gap(const ElementData &ed, const Leaf &leaf, const Eigen::MatrixXd &Jc, double &estimate) const
+	{
+		// AMIPS: the Jensen or smooth bound minus AMIPS by quadrature
+		const double a = 2. / dim_;
+		const bool smooth = params_.bound == Bound::Smooth;
+		const Eigen::VectorXd bl = leaf_coefficients(leaf, Jc);
+		Eigen::VectorXd h = bl.array().pow(-a);
+		for (const int m : zero_set(leaf))
+			h(m) = 0;
+		const Eigen::VectorXd *zq = leaf.zero_vertex < 0 ? nullptr : &zero_quad_factor_[leaf.zero_kind - 1][leaf.zero_vertex];
+		const RowMat VW = Bq_quad_ * (leaf.S * ed.Wc);
+		const RowMat VJ = Bq_quad_ * (leaf.S * Jc);
+		double bound = 0, quad = 0;
+		for (int k = 0; k < VW.rows(); ++k)
+		{
+			const Small Wk = small_at(VW.row(k).data(), dim_), Jk = small_at(VJ.row(k).data(), dim_);
+			const double dW = det_small(Wk);
+			const double wk = quad_w_(k) * leaf.volume_fraction * std::pow(dW, 1 + a);
+			const double T = Jk.lazyProduct(cofactor_small(Wk).transpose() / dW).squaredNorm();
+			const double dJ = det_small(Jk);
+			if (!smooth)
+				bound += wk * (zq ? (*zq)(k) : 1.) * T * quad_B_.row(k).dot(h);
+			quad += dJ > 0 ? wk * T * std::pow(dJ, -a) : inf;
+		}
+		if (smooth)
+			bound = leaf_smooth_bound(ed, leaf, Jc, bl);
+		estimate = quad;
+		return bound - quad;
+	}
+
 	int BernsteinValidityForm::refine_element(const int e, const Eigen::MatrixXd &U)
 	{
 		ElementData &ed = elements_[e];
 		const int nc = 1 << dim_;
-		const double a = 2. / dim_;
 		const Eigen::MatrixXd Jc = jacobian_coefficients(ed, U);
 
-		// Per-leaf gap between the bound and a quadrature estimate of AMIPS.
+		// Per-leaf gap between the bound and a quadrature estimate of the energy.
 		std::vector<double> gaps(ed.leaves.size(), 0);
 		double Ee = 0;
+		for (size_t l = 0; l < ed.leaves.size(); ++l)
 		{
-			for (size_t l = 0; l < ed.leaves.size(); ++l)
-			{
-				const Leaf &leaf = ed.leaves[l];
-				const bool smooth = params_.bound == Bound::Smooth;
-				const Eigen::VectorXd bl = leaf_coefficients(leaf, Jc);
-				Eigen::VectorXd h = bl.array().pow(-a);
-				for (const int m : zero_set(leaf))
-					h(m) = 0;
-				const Eigen::VectorXd *zq = leaf.zero_vertex < 0 ? nullptr : &zero_quad_factor_[leaf.zero_kind - 1][leaf.zero_vertex];
-				const RowMat VW = Bq_quad_ * (leaf.S * ed.Wc);
-				const RowMat VJ = Bq_quad_ * (leaf.S * Jc);
-				double bound = 0, quad = 0;
-				for (int k = 0; k < VW.rows(); ++k)
-				{
-					const Small Wk = small_at(VW.row(k).data(), dim_), Jk = small_at(VJ.row(k).data(), dim_);
-					const double dW = det_small(Wk);
-					const double wk = quad_w_(k) * leaf.volume_fraction * std::pow(dW, 1 + a);
-					const double T = Jk.lazyProduct(cofactor_small(Wk).transpose() / dW).squaredNorm();
-					const double dJ = det_small(Jk);
-					if (!smooth)
-						bound += wk * (zq ? (*zq)(k) : 1.) * T * quad_B_.row(k).dot(h);
-					quad += dJ > 0 ? wk * T * std::pow(dJ, -a) : inf;
-				}
-				if (smooth)
-					bound = leaf_smooth_bound(ed, leaf, Jc, bl);
-				gaps[l] = bound - quad;
-				Ee += quad;
-			}
+			double quad = 0;
+			gaps[l] = leaf_gap(ed, ed.leaves[l], Jc, quad);
+			Ee += quad;
 		}
 
 		std::vector<Leaf> out;
