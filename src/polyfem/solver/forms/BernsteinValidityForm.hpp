@@ -11,6 +11,8 @@
 #include <memory>
 #include <vector>
 
+namespace polyfem::io { struct BernsteinCheckpoint; }
+
 namespace polyfem::solver
 {
 	/// @brief AMIPS replaced by an upper bound built on the Bernstein
@@ -128,6 +130,7 @@ namespace polyfem::solver
 		void second_derivative_unweighted(const Eigen::VectorXd &x, StiffnessMatrix &hessian) const override;
 
 	private:
+		friend struct polyfem::io::BernsteinCheckpoint;
 		using Path = std::vector<int>;
 		using RowMat = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
 

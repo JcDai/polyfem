@@ -1560,6 +1560,7 @@
         "default": null,
         "type": "object",
         "optional": [
+            "solve_phase",
             "max_threads",
             "linear",
             "adjoint_linear",
@@ -1570,6 +1571,13 @@
             "advanced"
         ],
         "doc": "The settings for the solver including linear solver, nonlinear solver, and some advanced options."
+    },
+    {
+        "pointer": "/solver/solve_phase",
+        "type": "string",
+        "options": ["full", "project", "reduced"],
+        "default": "full",
+        "doc": "Static nonlinear elasticity: full solve, hard projection only, or checked reduced solve without AL."
     },
     {
         "pointer": "/solver/max_threads",
@@ -2711,13 +2719,13 @@
         "optional": [
             "path"
         ],
-        "doc": "Versioned, self-contained transient checkpoint output."
+        "doc": "Versioned checkpoint for transient or static nonlinear elastic solves."
     },
     {
         "pointer": "/output/checkpoint/path",
         "default": "",
         "type": "string",
-        "doc": "Checkpoint path with an integer format placeholder."
+        "doc": "Checkpoint path. Use an integer format placeholder for time steps."
     },
     {
         "pointer": "/output/paraview",

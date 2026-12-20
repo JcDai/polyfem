@@ -15,6 +15,8 @@
 #include <polyfem/utils/Jacobian.hpp>
 
 #include <polyfem/io/MatrixIO.hpp>
+#include <polyfem/io/QuadratureCheckpoint.hpp>
+#include <polyfem/io/ResourceIO.hpp>
 #include <polyfem/io/Evaluator.hpp>
 #include <polyfem/io/OBJWriter.hpp>
 #include <polyfem/io/SolverCSVWriter.hpp>
@@ -828,6 +830,16 @@ namespace polyfem::varform
 			space_.n_bases, size, space_.basis_list(), space_.geometry_basis_list(), *problem);
 	}
 
+	void NonlinearElasticStaticVarForm::serialize_checkpoint(io::CheckpointWriter &writer, const Eigen::MatrixXd &solution, const io::CheckpointMetadata &metadata) const
+	{
+		ElasticVarForm::serialize_checkpoint(writer, solution, metadata);
+		if (solve_data_.bernstein_form)
+			io::BernsteinCheckpoint::save(writer, *solve_data_.bernstein_form);
+		else if (primary_assembler_->name() == "AMIPS" && is_conservative(args["solver"]["advanced"]["check_inversion"].get<ElementInversionCheck>())
+				 && args["solver"]["advanced"]["degenerate_edges"] == "")
+			io::AdaptiveRuleCheckpoint::save(writer, space_.basis_list());
+	}
+
 	void NonlinearElasticStaticVarForm::solve_problem(
 		Eigen::MatrixXd &sol,
 		const InitialConditionOverride *initial_condition_override,
@@ -855,6 +867,10 @@ namespace polyfem::varform
 			else if (sol.cols() != 1)
 				log_and_throw_error("Static elasticity requires exactly one initial solution column.");
 		}
+		if (!sol.allFinite())
+			log_and_throw_error("Non-finite initial displacement.");
+		if (has_macro_strain() && (args["solver"]["solve_phase"] != "full" || args["output"]["checkpoint"]["path"] != ""))
+			log_and_throw_error("Separate phases and static checkpoints do not support homogenization.");
 		if (has_macro_strain())
 		{
 			Eigen::VectorXd extended_solution = init_homogenization_solve(sol, 0.0, initial_condition_override);
@@ -864,6 +880,8 @@ namespace polyfem::varform
 		{
 			init_solve(sol, 1.0, initial_condition_override);
 			solve_tensor_nonlinear(0, sol, true);
+			if (args["output"]["checkpoint"]["path"] != "")
+				save_elastic_step_state(0, 0, 0, sol, nullptr);
 			if (post_step)
 				post_step(0, sol);
 		}
@@ -1087,7 +1105,7 @@ namespace polyfem::varform
 		{
 			if (args["space"].value("basis_type", std::string("Lagrange")) != "Bernstein")
 				log_and_throw_error("Degenerate edge metadata requires space.basis_type = Bernstein");
-			const std::string path = utils::resolve_path(degenerate_file, args.value("root_path", std::string()), false);
+			const std::string path = resources_.materialize(degenerate_file).string();
 			if (!jensen)
 				solve_data_.elastic_form->load_degenerate_edges(path, space_.space_in_node_to_node);
 			else if (auto corners = utils::read_degenerate_edges(path, space_.space_in_node_to_node, *space_.bases); !corners.empty())
@@ -1114,6 +1132,13 @@ namespace polyfem::varform
 				logger().info("Degenerate corners: {} of {} elements", marked, space_.bases->size());
 			}
 		}
+
+		if (jensen && checkpoint_reader_ && name() == "NonlinearElasticStatic")
+			io::BernsteinCheckpoint::restore(checkpoint_reader_->get(), *solve_data_.bernstein_form);
+		else if (!jensen && checkpoint_reader_ && name() == "NonlinearElasticStatic"
+				 && checkpoint_reader_->get().exists(io::AdaptiveRuleCheckpoint::path))
+			io::AdaptiveRuleCheckpoint::restore(checkpoint_reader_->get(), mesh_->dimension(),
+											   *space_.bases, space_.geometry_basis_list(), ass_vals_cache_);
 
 		for (const auto &form : forms)
 			form->set_output_dir(output_path);
@@ -1543,18 +1568,51 @@ namespace polyfem::varform
 			save_subsolve(stats.solver_info.size(), step, sol);
 		};
 
-		Eigen::MatrixXd prev_sol = sol;
+		const std::string phase = args["solver"].value("solve_phase", "full");
+		const bool project = phase == "project";
+		const bool reduced = phase == "reduced";
+		const bool report = project || reduced || (name() == "NonlinearElasticStatic" && args["output"]["checkpoint"]["path"] != "");
+		if (report && nl_problem.uses_lagging())
+			log_and_throw_error("Separate static phases do not support lagging.");
+
+		// Measure constraint violations in full displacement coordinates.
+		const auto residual = [&](const Eigen::VectorXd &x) {
+			double error = 0;
+			for (const auto &form : solve_data_.al_form)
+			{
+				const auto &A = form->constraint_matrix();
+				if (A.rows())
+				{
+					if (A.cols() != x.size())
+						log_and_throw_error("Unexpected hard constraint dimensions.");
+					const Eigen::VectorXd r = A * x - form->constraint_value();
+					if (!r.allFinite())
+						log_and_throw_error("Non-finite hard constraint residual.");
+					error = std::max(error, r.lpNorm<Eigen::Infinity>());
+				}
+			}
+			return error;
+		};
+		json diagnostics;
+		if (report)
 		{
-			// Experiments (al_soft_scale): the soft constraints' weights are
-			// scaled for the AL phase only.
+			diagnostics = {{"solve_phase", phase}, {"warm_started", checkpoint_reader_.has_value()},
+						   {"initial_hard_residual_inf", residual(sol)}};
+		}
+		Eigen::MatrixXd prev_sol = sol;
+		if (!reduced)
+		{
+			// Keep the soft resources loaded for restart, but suppress both
+			// penalties until projection succeeds in project mode.
 			std::vector<std::pair<std::shared_ptr<solver::Form>, double>> scaled_soft;
-			if (experiments::settings().al_soft_scale != 1)
+			const double soft_scale = project ? 0 : experiments::settings().al_soft_scale;
+			if (soft_scale != 1)
 				for (const auto &f : nl_problem.forms())
 					if (std::dynamic_pointer_cast<solver::QuadraticPenaltyForm>(f))
 					{
 						const double w = f->solver::Form::weight();
 						scaled_soft.emplace_back(f, w);
-						f->set_weight(w * experiments::settings().al_soft_scale);
+						f->set_weight(w * soft_scale);
 					}
 			const auto restore = [&]() {
 				for (auto &[f, w] : scaled_soft)
@@ -1571,12 +1629,53 @@ namespace polyfem::varform
 				throw;
 			}
 			restore();
-			if (!scaled_soft.empty())
+			if (!project && !scaled_soft.empty())
 				logger().info("Restored the weights of {} soft constraints for the solve in the reduced space", scaled_soft.size());
 		}
 
-		al_solver.solve_reduced(nl_problem, sol,
-								args["solver"]["nonlinear"], args["solver"]["linear"], units.characteristic_length());
+		if (report)
+		{
+			// solve_al checks feasibility of the projection but returns the full AL iterate.
+			const Eigen::VectorXd z = nl_problem.full_to_reduced(sol);
+			const Eigen::VectorXd projected = nl_problem.reduced_to_full(z);
+			if (!projected.allFinite())
+				log_and_throw_error("Non-finite projected displacement.");
+			diagnostics["initial_displacement_norm"] = prev_sol.norm();
+			diagnostics["projection_delta_inf"] = (projected - sol).lpNorm<Eigen::Infinity>();
+			diagnostics["al_subsolves"] = stats.solver_info.size();
+			if (project)
+			{
+				sol = projected;
+				diagnostics["final_displacement_norm"] = sol.norm();
+				diagnostics["hard_residual_inf"] = residual(sol);
+				diagnostics["projection_succeeded"] = true;
+				diagnostics["reduced_iterations"] = 0;
+				stats.solver_info.push_back({{"type", "project"}, {"t", step}, {"info", diagnostics}});
+				return;
+			}
+			// Keep the actual solver to report its termination reason even without track_info.
+			nl_solver = polysolve::nonlinear::Solver::create(
+				args["solver"]["nonlinear"], args["solver"]["linear"],
+				units.characteristic_length() * nl_problem.normalize_forms(), logger());
+		}
+		al_solver.solve_reduced(nl_problem, sol, args["solver"]["nonlinear"],
+								args["solver"]["linear"], units.characteristic_length(), report ? nl_solver : nullptr);
+		if (report)
+		{
+			using namespace polysolve::nonlinear;
+			const auto status = nl_solver->status();
+			const bool converged = status == Status::GradNormTolerance || status == Status::RelGradNormTolerance
+								   || (nl_solver->allow_non_grad_convergence && is_converged_status(status));
+			diagnostics["final_displacement_norm"] = sol.norm();
+			diagnostics["converged"] = converged;
+			diagnostics["termination_reason"] = std::string(status_message(status));
+			diagnostics["reduced_iterations"] = nl_solver->current_criteria().iterations;
+			diagnostics["hard_residual_inf"] = residual(sol);
+			diagnostics["projection_succeeded"] = true;
+			stats.solver_info.back()["info"].update(diagnostics);
+			if (!converged || !sol.allFinite())
+				log_and_throw_error("Reduced solve did not converge: {}", status_message(status));
+		}
 
 		if (args["space"]["advanced"]["count_flipped_els_continuous"])
 		{
