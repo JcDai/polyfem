@@ -7,6 +7,7 @@
 
 #include <polyfem/State.hpp>
 #include <polyfem/quadrature/ConicalProductQuadrature.hpp>
+#include <polyfem/solver/forms/BernsteinIsometricForm.hpp>
 #include <polyfem/solver/forms/BernsteinValidityForm.hpp>
 #include <polyfem/utils/Jacobian.hpp>
 
@@ -20,6 +21,8 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <string>
 
 using namespace polyfem;
@@ -53,7 +56,7 @@ namespace
 			for (int j = 0; j < m; ++j)
 				for (int i = 0; i < m; ++i)
 					V.row(r++) << i / double(n), j / double(n), k / double(n);
-		const std::array<std::array<int, 3>, 6> perms = {{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}};
+		const std::array<std::array<int, 3>, 6> perms = {{{{0, 1, 2}}, {{0, 2, 1}}, {{1, 0, 2}}, {{1, 2, 0}}, {{2, 0, 1}}, {{2, 1, 0}}}};
 		int f = 0;
 		for (int k = 0; k < n; ++k)
 			for (int j = 0; j < n; ++j)
@@ -276,4 +279,159 @@ TEST_CASE("JensenAMIPS: unsupported conservative check fails at setup", "[jensen
 	state.load_mesh();
 	Eigen::MatrixXd sol;
 	REQUIRE_THROWS_WITH(state.solve(sol), Catch::Matchers::ContainsSubstring("does not support 3D elements of order 4"));
+}
+
+// ---- The smooth AMIPS bound and the isometric bound (JensenIsometric) at every order
+
+namespace
+{
+	struct BoundVariant
+	{
+		std::string material; // JensenAMIPS (smooth bound) or JensenIsometric
+		std::string barrier;  // JensenIsometric only
+	};
+
+	json bound_args(const int dim, const int order, const std::string &basis, const std::string &check, const BoundVariant &v)
+	{
+		json args = jensen_args(dim, order, basis, check);
+		if (v.material == "JensenAMIPS")
+			args["solver"]["advanced"]["bernstein_validity"]["bound"] = "smooth";
+		else
+			args["materials"] = {{"type", "JensenIsometric"}, {"barrier", v.barrier}};
+		return args;
+	}
+
+	std::unique_ptr<solver::BernsteinValidityForm> make_bound_form(const test::ElasticFormDebugData &data, const int dim, const BoundVariant &v)
+	{
+		solver::BernsteinValidityForm::Params params;
+		if (v.material == "JensenAMIPS")
+		{
+			params.bound = solver::BernsteinValidityForm::Bound::Smooth;
+			return std::make_unique<solver::BernsteinValidityForm>(data.space.n_bases, data.bases, data.space.geometry_basis_list(), data.assembler, dim == 3, params);
+		}
+		return std::make_unique<solver::BernsteinIsometricForm>(data.space.n_bases, data.bases, data.space.geometry_basis_list(), data.assembler, dim == 3, params);
+	}
+
+	/// int density(F) dV over element e (unscaled), conical product rule of order 40.
+	double fine_integral(const basis::ElementBases &b, const basis::ElementBases &g, const Eigen::MatrixXd &U, const int dim, const std::function<double(const Eigen::MatrixXd &)> &density)
+	{
+		quadrature::Quadrature q;
+		quadrature::conical_product_quadrature(dim, 40, q);
+		std::vector<Eigen::MatrixXd> W;
+		g.eval_geom_mapping_grads(q.points, W); // row i = d x / d xi_i
+		for (auto &w : W)
+			w.transposeInPlace(); // J(a, i) = d x_a / d xi_i, as the form
+		double sum = 0;
+		for (int k = 0; k < q.points.rows(); ++k)
+		{
+			Eigen::MatrixXd J = W[k], gr;
+			for (size_t j = 0; j < b.bases.size(); ++j)
+			{
+				b.bases[j].eval_grad(q.points.row(k), gr);
+				J.noalias() += U.row(j).transpose() * gr.row(0);
+			}
+			const Eigen::MatrixXd F = J * W[k].inverse();
+			if (!(F.determinant() > 0))
+				return std::numeric_limits<double>::infinity();
+			sum += q.weights(k) * std::abs(W[k].determinant()) * density(F);
+		}
+		return sum;
+	}
+} // namespace
+
+TEST_CASE("Smooth and isometric bounds form at any order", "[jensen][form][bounds_any_order]")
+{
+	const int dim = GENERATE(2, 3);
+	const int order = GENERATE(1, 2, 3, 4);
+	const std::string basis = GENERATE("Bernstein", "Lagrange");
+	const BoundVariant v = GENERATE(BoundVariant{"JensenAMIPS", ""}, BoundVariant{"JensenIsometric", "log"}, BoundVariant{"JensenIsometric", "inverse"});
+	CAPTURE(dim, order, basis, v.material, v.barrier);
+
+	State state;
+	state.init(bound_args(dim, order, basis, "Discrete", v), true);
+	state.load_mesh();
+	const auto form = prepared_form(state);
+	auto data = test::VarFormTestAccess::elastic_form_data(*form);
+	const int ndof = data.space.n_bases * dim;
+	const Eigen::VectorXd x0 = Eigen::VectorXd::Zero(ndof);
+
+	auto bound = make_bound_form(data, dim, v);
+	bound->init(x0);
+	// at rest, and at a random valid displacement (finite differences, certified step, smooth bound >= AMIPS)
+	check_self_test(bound->self_test(x0));
+	std::srand(7);
+	Eigen::VectorXd x = 0.03 * Eigen::VectorXd::Random(ndof);
+	// Lagrange nodes at P3-P4 amplify random displacements in the Bernstein form: shrink until valid
+	for (int i = 0; i < 20 && !(bound->min_relative_coefficient(x) > 0.05); ++i)
+		x /= 2;
+	REQUIRE(bound->min_relative_coefficient(x) > 0.05);
+	check_self_test(bound->self_test(x));
+
+	if (v.material == "JensenAMIPS")
+		return; // the smooth bound >= AMIPS is checked by self_test
+
+	// the isometric bound >= |F|^2 + h(det F) by fine quadrature, per element
+	const bool inverse = v.barrier == "inverse";
+	const auto density = [inverse](const Eigen::MatrixXd &F) {
+		const double J = F.determinant();
+		return F.squaredNorm() + (inverse ? 2 / J : -2 * std::log(J));
+	};
+	const auto geom = data.space.geometry_basis_list();
+	double worst_gap = std::numeric_limits<double>::infinity(), worst_rest = 0;
+	for (size_t e = 0; e < data.bases.size(); ++e)
+	{
+		const Eigen::MatrixXd U0 = bound->local_displacement(e, x0), U = bound->local_displacement(e, x);
+		const double E0 = bound->element_energy(e, U0, nullptr, nullptr), E = bound->element_energy(e, U, nullptr, nullptr);
+		const double f0 = fine_integral(data.bases[e], geom[e], U0, dim, density), f = fine_integral(data.bases[e], geom[e], U, dim, density);
+		REQUIRE(std::isfinite(E0));
+		REQUIRE(std::isfinite(E));
+		const double scale = E0 / f0; // straight elements at rest: the bound is exact
+		worst_rest = std::max(worst_rest, std::abs(E0 - scale * f0) / E0);
+		worst_gap = std::min(worst_gap, (E - scale * f) / (scale * f));
+	}
+	CAPTURE(worst_gap);
+	CHECK(worst_gap >= -1e-9);
+}
+
+TEST_CASE("Smooth and isometric bounds solve at any order", "[jensen][solve][bounds_any_order]")
+{
+	const int dim = GENERATE(2, 3);
+	const int order = GENERATE(1, 2, 3, 4);
+	const std::string basis = GENERATE("Bernstein", "Lagrange");
+	const BoundVariant v = GENERATE(BoundVariant{"JensenAMIPS", ""}, BoundVariant{"JensenIsometric", "log"}, BoundVariant{"JensenIsometric", "inverse"});
+	const std::string check = supported_check(dim, order);
+	CAPTURE(dim, order, basis, v.material, v.barrier, check);
+
+	State state;
+	state.init(bound_args(dim, order, basis, check, v), true);
+	state.load_mesh();
+	Eigen::MatrixXd sol;
+	REQUIRE_NOTHROW(state.solve(sol));
+
+	const auto form = prepared_form(state);
+	auto data = test::VarFormTestAccess::elastic_form_data(*form);
+	const Eigen::VectorXd u = sol.col(0);
+	double worst_bc = 0;
+	for (const auto &eb : data.bases)
+		for (const auto &b : eb.bases)
+			for (const auto &g : b.global())
+			{
+				const double px = g.node(0);
+				if (std::abs(px) > 1e-9 && std::abs(px - 1) > 1e-9)
+					continue;
+				const bool moved = std::abs(px - 1) <= 1e-9;
+				for (int d = 0; d < dim; ++d)
+					worst_bc = std::max(worst_bc, std::abs(u(g.index * dim + d) - (moved ? (d == 0 ? -0.2 : (d == 1 ? 0.2 : 0.)) : 0.)));
+			}
+	CHECK(worst_bc < 1e-8);
+
+	auto bound = make_bound_form(data, dim, v);
+	REQUIRE_NOTHROW(bound->init(u));
+	CHECK(bound->min_relative_coefficient(u) > 0);
+	CHECK(std::isfinite(bound->value(u)));
+	if (check != "Discrete")
+	{
+		const auto [valid, id, tree] = utils::is_valid(dim, data.bases, data.space.geometry_basis_list(), u);
+		CHECK(valid);
+	}
 }

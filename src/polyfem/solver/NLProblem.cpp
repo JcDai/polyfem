@@ -179,10 +179,10 @@ namespace polyfem::solver
 				{
 					const auto &c = m->corners[e];
 					if (c.vertex < 0) continue;
-					for (const int near : c.near_nodes)
+					for (const int near_v : c.near_nodes)
 						for (int k = 0; k < m->dim; ++k)
 							pairs.emplace_back(m->dofs[e * m->n_per + c.vertex] * m->dim + k,
-								m->dofs[e * m->n_per + near] * m->dim + k);
+								m->dofs[e * m->n_per + near_v] * m->dim + k);
 				}
 		}
 		build_dof_identifications(pairs);
