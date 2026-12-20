@@ -1171,11 +1171,11 @@ TEST_CASE("initial flipped element check supports declared collapsed corners", "
 		for (int i = 0; i <= dim; ++i)
 			cells(0, i) = i;
 		auto mesh = mesh::Mesh::create(mesh::MeshData(cp.topRows(dim + 1), cells));
-		const int near = near_node(dim, 0, 1);
-		cp.row(near) = cp.row(0);
+		const int near_v = near_node(dim, 0, 1);
+		cp.row(near_v) = cp.row(0);
 		std::vector<DegenerateCorner> corners(1);
 		corners[0].vertex = 0;
-		corners[0].near_nodes = {near};
+		corners[0].near_nodes = {near_v};
 
 		// valid collapse passes only with metadata
 		{

@@ -218,8 +218,8 @@ namespace
 				for (int d = 0; d < dim; ++d)
 					D(i, d) = normal(rng);
 			for (const auto &c : corners)
-				for (const int near : c.near_nodes)
-					D.row(near) = D.row(c.vertex);
+				for (const int near_v : c.near_nodes)
+					D.row(near_v) = D.row(c.vertex);
 			return D / D.norm() * std::sqrt(double(n));
 		}
 

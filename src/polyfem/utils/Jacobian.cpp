@@ -463,7 +463,7 @@ namespace polyfem::utils
 		struct P3Layout
 		{
 			std::vector<int> vertex;
-			std::vector<std::vector<int>> near;
+			std::vector<std::vector<int>> near_v;
 		};
 
 		P3Layout p3_layout(const int dim)
@@ -480,13 +480,13 @@ namespace polyfem::utils
 				ref(k, k - 1) = 1;
 			P3Layout layout;
 			layout.vertex.resize(dim + 1);
-			layout.near.assign(dim + 1, std::vector<int>(dim + 1, -1));
+			layout.near_v.assign(dim + 1, std::vector<int>(dim + 1, -1));
 			for (int v = 0; v <= dim; ++v)
 			{
 				layout.vertex[v] = find(ref.row(v));
 				for (int w = 0; w <= dim; ++w)
 					if (w != v)
-						layout.near[v][w] = find(ref.row(v) + (ref.row(w) - ref.row(v)) / 3.);
+						layout.near_v[v][w] = find(ref.row(v) + (ref.row(w) - ref.row(v)) / 3.);
 			}
 			return layout;
 		}
@@ -564,14 +564,14 @@ namespace polyfem::utils
 				{
 					if (v == w)
 						continue;
-					const auto pair = std::make_pair(unconstrained_node(bs, layout.vertex[v]), unconstrained_node(bs, layout.near[v][w]));
+					const auto pair = std::make_pair(unconstrained_node(bs, layout.vertex[v]), unconstrained_node(bs, layout.near_v[v][w]));
 					if (!edges.count(pair))
 						continue;
 					auto &c = result[e];
 					if (c.vertex >= 0 && c.vertex != v)
 						log_and_throw_error("Element {}: degenerate corners at more than one vertex are unsupported", e);
 					c.vertex = v;
-					c.near_nodes.push_back(layout.near[v][w]);
+					c.near_nodes.push_back(layout.near_v[v][w]);
 					found.insert(pair);
 				}
 			}
@@ -790,9 +790,9 @@ namespace polyfem::utils
 			const auto &c = m.corners[e];
 			const int o = e * m.n_per;
 			const int v = o + c.vertex;
-			for (const int near : c.near_nodes)
+			for (const int near_v : c.near_nodes)
 			{
-				const int n = o + near;
+				const int n = o + near_v;
 				for (int k = 0; k < m.dim; ++k)
 				{
 					bool same;
@@ -919,10 +919,10 @@ namespace polyfem::utils
 			// independent Lagrange conversions need not produce equal bounds.
 			const auto &corner = m.corners[e];
 			if (corner.vertex >= 0)
-				for (const int near : corner.near_nodes)
+				for (const int near_v : corner.near_nodes)
 				{
-					m.rest_lo.row(e * m.n_per + near) = m.rest_lo.row(e * m.n_per + corner.vertex);
-					m.rest_hi.row(e * m.n_per + near) = m.rest_hi.row(e * m.n_per + corner.vertex);
+					m.rest_lo.row(e * m.n_per + near_v) = m.rest_lo.row(e * m.n_per + corner.vertex);
+					m.rest_hi.row(e * m.n_per + near_v) = m.rest_hi.row(e * m.n_per + corner.vertex);
 				}
 		}
 #else

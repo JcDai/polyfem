@@ -618,8 +618,8 @@ namespace polyfem::solver
 	void BernsteinValidityForm::keep_collapsed(const int e, Eigen::MatrixXd &D) const
 	{
 		const ElementData &ed = elements_[e];
-		for (const int near : ed.near_nodes)
-			D.row(near) = D.row(ed.degenerate_vertex);
+		for (const int near_v : ed.near_nodes)
+			D.row(near_v) = D.row(ed.degenerate_vertex);
 	}
 
 	void BernsteinValidityForm::check_collapse(const Eigen::VectorXd &x) const
@@ -632,8 +632,8 @@ namespace polyfem::solver
 			if (ed.degenerate_vertex < 0)
 				continue;
 			const Eigen::MatrixXd U = local_displacement(e, x);
-			for (const int near : ed.near_nodes)
-				if (U.row(near) != U.row(ed.degenerate_vertex))
+			for (const int near_v : ed.near_nodes)
+				if (U.row(near_v) != U.row(ed.degenerate_vertex))
 					log_and_throw_error("Bernstein validity form: element {}: the control point collapsed onto local vertex {} has moved away from it "
 										"(the degenerate corner's dofs must be identified by the solver)", e, ed.degenerate_vertex);
 		}

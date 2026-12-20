@@ -56,7 +56,7 @@ namespace
 			for (int j = 0; j < m; ++j)
 				for (int i = 0; i < m; ++i)
 					V.row(r++) << i / double(n), j / double(n), k / double(n);
-		const std::array<std::array<int, 3>, 6> perms = {{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}};
+		const std::array<std::array<int, 3>, 6> perms = {{{{0, 1, 2}}, {{0, 2, 1}}, {{1, 0, 2}}, {{1, 2, 0}}, {{2, 0, 1}}, {{2, 1, 0}}}};
 		int f = 0;
 		for (int k = 0; k < n; ++k)
 			for (int j = 0; j < n; ++j)
