@@ -144,6 +144,7 @@ namespace polyfem::varform
 	public:
 		using NonlinearElasticVarForm::NonlinearElasticVarForm;
 		std::string name() const override { return "NonlinearElasticStatic"; }
+		void serialize_checkpoint(io::CheckpointWriter &writer, const Eigen::MatrixXd &solution, const io::CheckpointMetadata &metadata) const override;
 
 	private:
 		void solve_problem(
