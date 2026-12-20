@@ -21,6 +21,8 @@ namespace polyfem::solver
 	{
 		if (!is_conservative(check_))
 			log_and_throw_error("InversionCheckForm needs a conservative check, not \"Discrete\"");
+		// fail here, not in the line search, where the error counts as a rejected step
+		utils::check_conservative_support(dim(), bases_, geom_bases_);
 		rest_nodes_ = utils::rest_nodes(dim(), bases_, geom_bases_);
 	}
 
