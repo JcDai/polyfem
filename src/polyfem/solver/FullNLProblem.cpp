@@ -3,10 +3,25 @@
 
 #include <polysolve/nonlinear/Criteria.hpp>
 
+#include <spdlog/sinks/sink.h>
+
+#include <algorithm>
 #include <iterator>
 
 namespace polyfem::solver
 {
+	namespace
+	{
+		/// True if some output of the logger writes this level. The logger's own
+		/// level is always trace (see State::init_logger); its sinks filter.
+		bool is_logged(const spdlog::level::level_enum level)
+		{
+			const auto &sinks = logger().sinks();
+			return logger().should_log(level)
+				   && std::any_of(sinks.begin(), sinks.end(), [&](const auto &sink) { return sink->should_log(level); });
+		}
+	} // namespace
+
 	FullNLProblem::FullNLProblem(const std::vector<std::shared_ptr<Form>> &forms, const bool is_residual)
 		: forms_(forms),
 		  is_residual_(is_residual)
@@ -138,14 +153,16 @@ namespace polyfem::solver
 
 	bool FullNLProblem::callback(const polysolve::nonlinear::Criteria &state, const TVector &x)
 	{
-		if (!is_residual() && logger().should_log(spdlog::level::debug))
+		// Costs an energy evaluation, so only when it is written: with log level
+		// trace, or in a log file (whose level is trace by default).
+		if (!is_residual() && is_logged(spdlog::level::trace))
 		{
 			EnergyComponents components;
 			const double total = energy(x, &components);
 			fmt::memory_buffer terms;
 			for (const auto &[name, term] : components)
 				fmt::format_to(std::back_inserter(terms), ", {}={:.12g}", name, term);
-			logger().debug("Energy after iteration {}: total={:.12g}{}", state.iterations, total, fmt::to_string(terms));
+			logger().trace("Energy after iteration {}: total={:.12g}{}", state.iterations, total, fmt::to_string(terms));
 		}
 		return true;
 	}
