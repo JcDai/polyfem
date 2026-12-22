@@ -89,12 +89,19 @@ namespace polyfem::assembler
 						gradient.row(d) += global.val * vals.basis_values[j].grad.row(p) * data.fun(global.index * size() + d);
 			gradient = (gradient * vals.jac_it[p]).eval();
 			const MatrixNd deformation = MatrixNd::Identity(size(), size()) + gradient;
-			// A non-finite matrix can leave LAPACK's LU pivots uninitialized.
-			if (!deformation.allFinite())
-				log_and_throw_error("Non-finite output deformation in element {} at sample {}", data.el_id, p);
 			OutputStress stress(deformation);
 			stress.needs_stress = need_stress;
 			stress.needs_energy = need_energy;
+			if (!deformation.allFinite())
+			{
+				// There is no gradient at some points, such as the apex of a pyramid.
+				// Output NaN there without evaluating the stress: a non-finite matrix
+				// can leave LAPACK's LU pivots uninitialized.
+				stress.has_stress = false;
+				stress.energy = std::nan("");
+				emit(p, stress);
+				continue;
+			}
 			if ((need_stress || need_energy) && !compute_output_stress(data, vals, p, gradient, stress))
 				return false;
 			emit(p, stress);
