@@ -623,8 +623,6 @@ namespace polyfem::io
 		if (!mesh.is_volume() || mesh.has_poly()
 			|| !dynamic_cast<const Mesh3D &>(mesh).is_conforming())
 		{
-			if (geom_bases)
-				log_and_throw_error("Geometry-aware collision sampling requires a conforming volume mesh without polytopes.");
 			logger().warn("max_order collision-proxy sampling requires a conforming volume mesh without polytopes; falling back to the standard boundary extraction");
 			extract_boundary_mesh(mesh, n_bases, bases, total_local_boundary,
 								  node_positions, boundary_edges, boundary_triangles, displacement_map_entries);
