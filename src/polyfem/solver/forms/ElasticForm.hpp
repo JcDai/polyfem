@@ -37,11 +37,14 @@ namespace polyfem::solver
 		/// Caps the step before the line search instead of testing a point.
 		ConservativeContinuous,
 	};
+	// "Conservative", the former name of ConservativeContinuous, is still read;
+	// it comes last so that the current name is written.
 	NLOHMANN_JSON_SERIALIZE_ENUM(
 		polyfem::solver::ElementInversionCheck,
 		{{ElementInversionCheck::Discrete, "Discrete"},
 		 {ElementInversionCheck::ConservativeStatic, "ConservativeStatic"},
-		 {ElementInversionCheck::ConservativeContinuous, "ConservativeContinuous"}})
+		 {ElementInversionCheck::ConservativeContinuous, "ConservativeContinuous"},
+		 {ElementInversionCheck::ConservativeContinuous, "Conservative"}})
 
 	/// @brief Does this strategy certify validity, rather than relying on
 	/// sampled quantities turning non-finite?

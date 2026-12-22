@@ -1036,6 +1036,16 @@ namespace
 } // namespace
 
 
+TEST_CASE("The former name of the continuous inversion check is still read", "[jacobian]")
+{
+	using polyfem::solver::ElementInversionCheck;
+	CHECK(json("Conservative").get<ElementInversionCheck>() == ElementInversionCheck::ConservativeContinuous);
+	CHECK(json("ConservativeContinuous").get<ElementInversionCheck>() == ElementInversionCheck::ConservativeContinuous);
+	CHECK(json("ConservativeStatic").get<ElementInversionCheck>() == ElementInversionCheck::ConservativeStatic);
+	CHECK(json("Discrete").get<ElementInversionCheck>() == ElementInversionCheck::Discrete);
+	CHECK(json(ElementInversionCheck::ConservativeContinuous) == "ConservativeContinuous");
+}
+
 #ifdef POLYFEM_WITH_MISO
 #include <fstream>
 #include <filesystem>
