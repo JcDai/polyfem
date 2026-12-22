@@ -38,6 +38,7 @@ namespace polyfem::solver
 	class NLProblem;
 	class Form;
 	class BernsteinValidityForm;
+	class InversionCheckForm;
 	class ContactForm;
 	class PeriodicContactForm;
 	class MacroStrainALForm;
@@ -76,7 +77,7 @@ namespace polyfem::solver
 			const double jacobian_threshold,
 			const solver::ElementInversionCheck check_inversion,
 			const unsigned conservative_max_iter,
-			/// solver/advanced/bernstein_validity: settings of the form
+			/// solver/advanced/bernstein_validity: settings of the Jensen bound
 			/// (BernsteinValidityForm), which replaces the elastic form when the
 			/// assembler is the JensenAMIPS or JensenIsometric material
 			const json &bernstein_validity,
@@ -200,9 +201,15 @@ namespace polyfem::solver
 		std::shared_ptr<solver::ContactForm> contact_form;
 		std::shared_ptr<solver::ElasticForm> damping_form;
 		std::shared_ptr<solver::ElasticForm> elastic_form;
-		/// Form of the JensenAMIPS material or of the JensenIsometric material
-		/// (a BernsteinIsometricForm), in place of elastic_form.
+		/// The Jensen bound of AMIPS (JensenAMIPS material) or of the isometric energy
+		/// (JensenIsometric, a BernsteinIsometricForm), in place of elastic_form.
 		std::shared_ptr<solver::BernsteinValidityForm> bernstein_form;
+		/// check_inversion for bernstein_form (none if Discrete).
+		std::shared_ptr<solver::InversionCheckForm> inversion_check_form;
+		/// Degenerate corners (solver/advanced/degenerate_edges) shared by
+		/// bernstein_form and inversion_check_form; null otherwise (the elastic
+		/// form loads its own).
+		std::shared_ptr<const utils::DegenerateMesh> degenerate_mesh;
 		std::shared_ptr<solver::FrictionForm> friction_form;
 		std::shared_ptr<solver::InertiaForm> inertia_form;
 		std::shared_ptr<solver::PressureForm> pressure_form;

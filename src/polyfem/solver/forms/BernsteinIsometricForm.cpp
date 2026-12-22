@@ -107,6 +107,22 @@ namespace polyfem::solver
 			elements_[e].normalization = par.at("normalized")(uv, p, 0, e) != 0 ? rest_value : 1;
 		}
 
+		// sigma at the quadrature points of a leaf with a degenerate corner
+		const int p = barrier_ == Barrier::Inverse ? 2 : 1;
+		for (int kind = 1; kind <= 2; ++kind)
+		{
+			zero_sigma_pow_[kind - 1].resize(dim_ + 1);
+			zero_log_sigma_[kind - 1].resize(dim_ + 1);
+			for (int v = 0; v <= dim_; ++v)
+			{
+				Eigen::VectorXd s = Eigen::VectorXd::Ones(quad_B_.rows());
+				for (const int m : zero_sets_[kind - 1][v])
+					s -= quad_B_.col(m);
+				zero_sigma_pow_[kind - 1][v] = s.array().pow(-p);
+				zero_log_sigma_[kind - 1][v] = s.array().log();
+			}
+		}
+
 		logger().info("Bernstein isometric form (|F|^2 + h(det F), h(y) = {}, {}D): order {}, det J degree {} ({} coefficients per leaf), {} quadrature points, tau={} max_depth={} certify_depth={} rel_tol={} element_weight={} hessian={}",
 					  barrier_ == Barrier::Inverse ? "2 / y" : "-2 log y", dim_, order_, det_basis_.degree(), det_basis_.size(), quad_w_.size(),
 					  params_.tau, params_.max_depth, params_.certify_depth, params_.rel_tol, params_.mean_element_weight ? "mean" : "volume",
@@ -133,6 +149,9 @@ namespace polyfem::solver
 
 	void BernsteinIsometricForm::leaf_weights(const ElementData &ed, const Leaf &leaf, Eigen::VectorXd &c, double &constant) const
 	{
+		const auto &Z = zero_set(leaf);
+		const Eigen::VectorXd *sp = Z.empty() ? nullptr : &zero_sigma_pow_[leaf.zero_kind - 1][leaf.zero_vertex];
+		const Eigen::VectorXd *ls = Z.empty() ? nullptr : &zero_log_sigma_[leaf.zero_kind - 1][leaf.zero_vertex];
 		const RowMat VW = Bq_quad_ * (leaf.S * ed.Wc);
 		Eigen::VectorXd cw(VW.rows());
 		constant = 0;
@@ -141,14 +160,16 @@ namespace polyfem::solver
 			const double dW = det_small(small_at(VW.row(k).data(), dim_));
 			const double wq = quad_w_(k) * leaf.volume_fraction;
 			if (barrier_ == Barrier::Inverse)
-				cw(k) = wq * dW * dW;
+				cw(k) = wq * dW * dW * (sp ? (*sp)(k) : 1.);
 			else
 			{
-				cw(k) = wq * dW;
-				constant += 2 * wq * dW * std::log(dW);
+				cw(k) = wq * dW * (sp ? (*sp)(k) : 1.);
+				constant += 2 * wq * dW * (std::log(dW) - (ls ? (*ls)(k) : 0.));
 			}
 		}
 		c = quad_B_.transpose() * cw;
+		for (const int m : Z)
+			c(m) = 0;
 	}
 
 	void BernsteinIsometricForm::update_weights()
@@ -197,7 +218,7 @@ namespace polyfem::solver
 		const Eigen::MatrixXd Jc = jacobian_coefficients(ed, U);
 		const bool cached = e < (int)weights_.size() && weights_[e].size() == ed.leaves.size();
 
-		// barrier term, leaf by leaf
+		// barrier term, leaf by leaf: sum_a c_a h(b_a) + K
 		double E = 0;
 		RowMat VJlat, GLbuf, DD;
 		Eigen::MatrixXd Jlbuf;
@@ -208,7 +229,7 @@ namespace polyfem::solver
 			const bool root = leaf.path.empty(); // S = identity
 			const bool lattice_grad = grad && !hess;
 			const Eigen::VectorXd b = leaf_coefficients(leaf, Jc, lattice_grad ? &VJlat : nullptr);
-			if (!(b.minCoeff() > 0))
+			if (!(leaf_min(leaf, b) > 0))
 				return inf;
 			double K;
 			if (cached)
@@ -219,6 +240,11 @@ namespace polyfem::solver
 			E += K;
 			for (int m = 0; m < nb; ++m)
 			{
+				if (!(b(m) > 0)) // a structural zero (every other coefficient is positive here)
+				{
+					v(m) = w(m) = 0;
+					continue;
+				}
 				double d1, d2;
 				E += c(m) * barrier_value(b(m), derivs ? &d1 : nullptr, derivs ? &d2 : nullptr);
 				if (derivs)
@@ -313,11 +339,14 @@ namespace polyfem::solver
 	{
 		// the barrier term's bound minus the barrier term by quadrature (D is the same in both)
 		const Eigen::VectorXd b = leaf_coefficients(leaf, Jc);
+		const auto &Z = zero_set(leaf);
 		Eigen::VectorXd c;
 		double bound;
 		leaf_weights(ed, leaf, c, bound);
 		for (int m = 0; m < b.size(); ++m)
 		{
+			if (std::find(Z.begin(), Z.end(), m) != Z.end())
+				continue;
 			if (!(b(m) > 0))
 			{
 				bound = inf;

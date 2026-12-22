@@ -15,12 +15,17 @@
 #include <polyfem/utils/Jacobian.hpp>
 
 #include <polyfem/io/MatrixIO.hpp>
+#include <polyfem/io/QuadratureCheckpoint.hpp>
+#include <polyfem/io/ResourceIO.hpp>
 #include <polyfem/io/Evaluator.hpp>
 #include <polyfem/io/OBJWriter.hpp>
 #include <polyfem/io/SolverCSVWriter.hpp>
 
 #include <polyfem/solver/ALSolver.hpp>
+#include <polyfem/solver/forms/QuadraticPenaltyForm.hpp>
+#include <polyfem/utils/Experiments.hpp>
 #include <polyfem/solver/forms/BernsteinValidityForm.hpp>
+#include <polyfem/solver/forms/InversionCheckForm.hpp>
 #include <polyfem/solver/NLProblem.hpp>
 #include <polyfem/solver/NLHomoProblem.hpp>
 #include <polyfem/solver/forms/PeriodicContactForm.hpp>
@@ -42,6 +47,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <limits>
 
 namespace polyfem::varform
@@ -56,6 +62,91 @@ namespace polyfem::varform
 		clean_args["contact"].erase("_dhat_was_explicit");
 		ElasticVarForm::init(formulation, units, clean_args, out_path);
 		contact_dhat_was_explicit_ = contact_dhat_was_explicit;
+	}
+
+	void NonlinearElasticVarForm::save_last_accepted_result() const
+	{
+		if (!solve_data_.nl_problem)
+			return;
+		const auto &accepted = solve_data_.nl_problem->last_accepted_iterate();
+		if (!accepted || accepted->solution.size() == 0)
+			return;
+
+		const auto space = output_space();
+		const auto opts = export_options(space);
+		const Eigen::MatrixXd solution = accepted->solution;
+		const std::string solution_path = resolve_output_path("last_accepted_solution.txt");
+		if (save_solution_matrix(solution_path, solution, opts.reorder_output))
+			logger().info("Saved last accepted solution at t={} to {}", accepted->time, solution_path);
+		else
+			logger().error("Could not write last accepted solution to {}", solution_path);
+
+		ensure_output_sampler();
+		output_geometry_.save_vtu(
+			resolve_output_path("last_accepted.vtu"), space,
+			output_field_function(solution, opts), accepted->time, problem->is_time_dependent() ? dt : 1.0, opts);
+	}
+
+	void NonlinearElasticVarForm::save_static_rejection(
+		const ElasticForm::StaticRejection &rejection,
+		const ElasticForm::QuadratureSnapshot &after_refinement, const double time)
+	{
+		const int element = rejection.element;
+		auto space = output_space();
+		space.collision_mesh = nullptr;
+		auto opts = export_options(space);
+		opts.fields = {"solution"};
+		opts.volume = true;
+		opts.surface = opts.wire = opts.points = opts.sol_on_grid = false;
+
+		const std::filesystem::path directory = resolve_output_path(fmt::format("static_check_failure_{:04d}", ++static_rejection_exports_));
+		std::filesystem::create_directories(directory);
+		if (element >= 0)
+		{
+			const auto to_json = [](const ElasticForm::QuadratureSnapshot &snapshot) {
+				json points = json::array();
+				for (int i = 0; i < snapshot.rule.size(); ++i)
+				{
+					const Eigen::RowVectorXd point = snapshot.rule.points.row(i);
+					json sample = {{"point", std::vector<double>(point.data(), point.data() + point.size())},
+								   {"weight", snapshot.rule.weights(i)},
+								   {"integration_weight", snapshot.integration_weights(i)}};
+					if (const auto dir = snapshot.limit_directions.find(i); dir != snapshot.limit_directions.end())
+						sample["limit_direction"] = std::vector<double>(dir->second.data(), dir->second.data() + dir->second.size());
+					points.push_back(std::move(sample));
+				}
+				return points;
+			};
+			const json quadrature = {{"element", element}, {"witness_depth", rejection.witness_depth}, {"time", time}, {"coordinate_system", "reference simplex"}, {"before_refinement", to_json(rejection.before_refinement)}, {"after_refinement", to_json(after_refinement)}};
+			const auto path = directory / "quadrature.json";
+			std::ofstream out(path);
+			out << quadrature.dump(2) << '\n';
+			out.close();
+			if (!out)
+				logger().error("Could not write quadrature to {}", path.string());
+		}
+		ensure_output_sampler();
+		const double step_dt = problem->is_time_dependent() ? dt : 1.0;
+		const auto save = [&](const char *stem, const Eigen::MatrixXd &solution) {
+			save_solution_matrix((directory / (std::string(stem) + "_solution.txt")).string(), solution, opts.reorder_output);
+			const auto displacement = output_field_function(solution, opts);
+			const auto fields = [&, element](const io::OutputSample &sample) {
+				auto result = displacement(sample);
+				if (element >= 0 && sample.element_ids.size() <= sample.points.rows())
+				{
+					Eigen::MatrixXd mask = Eigen::MatrixXd::Zero(sample.points.rows(), 1);
+					mask.topRows(sample.element_ids.size()) = (sample.element_ids.array() == element).cast<double>().matrix();
+					result.push_back({"rejected_element", std::move(mask), io::OutputField::Association::Point});
+				}
+				return result;
+			};
+			output_geometry_.save_vtu(
+				(directory / (std::string(stem) + ".vtu")).string(), space, fields, time, step_dt, opts);
+		};
+		logger().info("Exporting static Jacobian line-search failure at element {} (witness depth {}, t={}) to {}",
+					  element, rejection.witness_depth, time, directory.string());
+		save("accepted", rejection.current);
+		save("rejected", rejection.trial);
 	}
 
 	void NonlinearElasticVarForm::reset()
@@ -73,6 +164,7 @@ namespace polyfem::varform
 		damping_assembler_ = nullptr;
 		damping_prev_assembler_ = nullptr;
 		contact_dhat_was_explicit_ = false;
+		static_rejection_exports_ = 0;
 	}
 
 	bool NonlinearElasticVarForm::has_macro_strain() const
@@ -737,6 +829,16 @@ namespace polyfem::varform
 			space_.n_bases, size, space_.basis_list(), space_.geometry_basis_list(), *problem);
 	}
 
+	void NonlinearElasticStaticVarForm::serialize_checkpoint(io::CheckpointWriter &writer, const Eigen::MatrixXd &solution, const io::CheckpointMetadata &metadata) const
+	{
+		ElasticVarForm::serialize_checkpoint(writer, solution, metadata);
+		if (solve_data_.bernstein_form)
+			io::BernsteinCheckpoint::save(writer, *solve_data_.bernstein_form);
+		else if (primary_assembler_->name() == "AMIPS" && is_conservative(args["solver"]["advanced"]["check_inversion"].get<ElementInversionCheck>())
+				 && args["solver"]["advanced"]["degenerate_edges"] == "")
+			io::AdaptiveRuleCheckpoint::save(writer, space_.basis_list());
+	}
+
 	void NonlinearElasticStaticVarForm::solve_problem(
 		Eigen::MatrixXd &sol,
 		const InitialConditionOverride *initial_condition_override,
@@ -764,6 +866,10 @@ namespace polyfem::varform
 			else if (sol.cols() != 1)
 				log_and_throw_error("Static elasticity requires exactly one initial solution column.");
 		}
+		if (!sol.allFinite())
+			log_and_throw_error("Non-finite initial displacement.");
+		if (has_macro_strain() && (args["solver"]["solve_phase"] != "full" || args["output"]["checkpoint"]["path"] != ""))
+			log_and_throw_error("Separate phases and static checkpoints do not support homogenization.");
 		if (has_macro_strain())
 		{
 			Eigen::VectorXd extended_solution = init_homogenization_solve(sol, 0.0, initial_condition_override);
@@ -773,6 +879,8 @@ namespace polyfem::varform
 		{
 			init_solve(sol, 1.0, initial_condition_override);
 			solve_tensor_nonlinear(0, sol, true);
+			if (args["output"]["checkpoint"]["path"] != "")
+				save_elastic_step_state(0, 0, 0, sol, nullptr);
 			if (post_step)
 				post_step(0, sol);
 		}
@@ -906,6 +1014,8 @@ namespace polyfem::varform
 		set_materials(*damping_prev_assembler_, mesh_->dimension());
 
 		const ElementInversionCheck check_inversion = args["solver"]["advanced"]["check_inversion"];
+		if (args["solver"]["advanced"]["bernstein_validity"].is_object() && args["solver"]["advanced"]["bernstein_validity"].value("enabled", false))
+			log_and_throw_error("solver/advanced/bernstein_validity/enabled is gone: choose the Jensen bound with the material type \"JensenAMIPS\" (AMIPS with power 1 on the rest pose)");
 		// Mixed with other types, the materials become MultiModels, which would evaluate
 		// JensenAMIPS (JensenIsometric) pointwise: the bound covers every element or none.
 		for (const std::string bernstein : {"JensenAMIPS", "JensenIsometric"})
@@ -988,6 +1098,48 @@ namespace polyfem::varform
 			mesh_.get(), &boundary_.total_local_boundary,
 			args["boundary_conditions"]["periodic"], /*fe_space_id=*/-1);
 
+		const std::string degenerate_file = args["solver"]["advanced"].value("degenerate_edges", std::string());
+		// The Bernstein bounds (JensenAMIPS, JensenIsometric) need the degenerate corners whatever check_inversion is.
+		const bool jensen = solve_data_.bernstein_form != nullptr;
+		if (!degenerate_file.empty() && (is_conservative(check_inversion) || jensen))
+		{
+			if (args["space"].value("basis_type", std::string("Lagrange")) != "Bernstein")
+				log_and_throw_error("Degenerate edge metadata requires space.basis_type = Bernstein");
+			const std::string path = resources_.materialize(degenerate_file).string();
+			if (!jensen)
+				solve_data_.elastic_form->load_degenerate_edges(path, space_.space_in_node_to_node);
+			else if (auto corners = utils::read_degenerate_edges(path, space_.space_in_node_to_node, *space_.bases); !corners.empty())
+			{
+				// No elastic form: the Jensen bound and the inversion check share the corners.
+				const auto &geom_bases = space_.geometry_basis_list();
+				solve_data_.degenerate_mesh = std::make_shared<const utils::DegenerateMesh>(
+					utils::make_degenerate_mesh(mesh_->dimension(), *space_.bases, geom_bases, std::move(corners)));
+				const auto &m = *solve_data_.degenerate_mesh;
+				solve_data_.bernstein_form->set_degenerate(&m);
+				if (solve_data_.inversion_check_form)
+					solve_data_.inversion_check_form->set_degenerate(solve_data_.degenerate_mesh);
+
+				// det J from the same control points the checks see, as the elastic
+				// form does when it loads them (output evaluates AMIPS pointwise).
+				std::vector<utils::ElementControlPoints> control_points(space_.bases->size());
+				for (int e = 0; e < (int)control_points.size(); ++e)
+					control_points[e] = utils::degenerate_control_points(m, e);
+				ass_vals_cache_.set_control_points(std::move(control_points));
+
+				int marked = 0;
+				for (const auto &c : m.corners)
+					marked += c.vertex >= 0;
+				logger().info("Degenerate corners: {} of {} elements", marked, space_.bases->size());
+			}
+		}
+
+		if (jensen && checkpoint_reader_ && name() == "NonlinearElasticStatic")
+			io::BernsteinCheckpoint::restore(checkpoint_reader_->get(), *solve_data_.bernstein_form);
+		else if (!jensen && checkpoint_reader_ && name() == "NonlinearElasticStatic"
+				 && checkpoint_reader_->get().exists(io::AdaptiveRuleCheckpoint::path))
+			io::AdaptiveRuleCheckpoint::restore(checkpoint_reader_->get(), mesh_->dimension(),
+												*space_.bases, space_.geometry_basis_list(), ass_vals_cache_);
+
 		for (const auto &form : forms)
 			form->set_output_dir(output_path);
 
@@ -1064,6 +1216,8 @@ namespace polyfem::varform
 			homo_problem->add_form(solve_data_.strain_al_lagr_form);
 
 		solve_data_.nl_problem = homo_problem;
+		if (solve_diagnostics_enabled_)
+			homo_problem->track_accepted_iterates();
 		const Eigen::VectorXd initial_reduced = Eigen::VectorXd::Zero(
 			homo_problem->reduced_size() + homo_problem->macro_reduced_size());
 		homo_problem->init(initial_reduced);
@@ -1228,6 +1382,8 @@ namespace polyfem::varform
 			ndof, t, forms, solve_data_.al_form,
 			polysolve::linear::Solver::create(args["solver"]["linear"], logger()),
 			characteristic_length, characteristic_force_density, pure_mass_, mesh_->dimension());
+		if (solve_diagnostics_enabled_)
+			solve_data_.nl_problem->track_accepted_iterates();
 		solve_data_.nl_problem->init(sol);
 		solve_data_.nl_problem->update_quantities(t, sol);
 
@@ -1311,6 +1467,11 @@ namespace polyfem::varform
 		// Initialize nonlinear problems
 
 		init_forms(args, mesh_->dimension(), sol, t);
+		if (solve_diagnostics_enabled_ && solve_data_.elastic_form)
+			solve_data_.elastic_form->set_static_rejection_callback(
+				[this](const ElasticForm::StaticRejection &rejection, const ElasticForm::QuadratureSnapshot &after_refinement, double time) {
+					save_static_rejection(rejection, after_refinement, time);
+				});
 
 		if (pure_mass_.size() == 0)
 			pure_mass_assembler_->assemble(mesh_->is_volume(), space_.n_bases, space_.basis_list(), space_.geometry_basis_list(), pure_mass_ass_vals_cache_, 0, pure_mass_, true);
@@ -1407,16 +1568,133 @@ namespace polyfem::varform
 			save_subsolve(stats.solver_info.size(), step, sol);
 		};
 
-		Eigen::MatrixXd prev_sol = sol;
-		al_solver.solve_al(nl_problem, sol,
-						   args["solver"]["augmented_lagrangian"]["nonlinear"], args["solver"]["linear"], units.characteristic_length());
+		const std::string phase = args["solver"].value("solve_phase", "full");
+		const bool project = phase == "project";
+		const bool reduced = phase == "reduced";
+		const bool report = project || reduced || (name() == "NonlinearElasticStatic" && args["output"]["checkpoint"]["path"] != "");
+		if (report && nl_problem.uses_lagging())
+			log_and_throw_error("Separate static phases do not support lagging.");
 
-		al_solver.solve_reduced(nl_problem, sol,
-								args["solver"]["nonlinear"], args["solver"]["linear"], units.characteristic_length());
+		// Measure constraint violations in full displacement coordinates.
+		const auto residual = [&](const Eigen::VectorXd &x) {
+			double error = 0;
+			for (const auto &form : solve_data_.al_form)
+			{
+				const auto &A = form->constraint_matrix();
+				if (A.rows())
+				{
+					if (A.cols() != x.size())
+						log_and_throw_error("Unexpected hard constraint dimensions.");
+					const Eigen::VectorXd r = A * x - form->constraint_value();
+					if (!r.allFinite())
+						log_and_throw_error("Non-finite hard constraint residual.");
+					error = std::max(error, r.lpNorm<Eigen::Infinity>());
+				}
+			}
+			return error;
+		};
+		json diagnostics;
+		if (report)
+		{
+			diagnostics = {{"solve_phase", phase}, {"warm_started", checkpoint_reader_.has_value()}, {"initial_hard_residual_inf", residual(sol)}};
+		}
+		Eigen::MatrixXd prev_sol = sol;
+		if (!reduced)
+		{
+			// Keep the soft resources loaded for restart, but suppress both
+			// penalties until projection succeeds in project mode.
+			std::vector<std::pair<std::shared_ptr<solver::Form>, double>> scaled_soft;
+			const double soft_scale = project ? 0 : experiments::settings().al_soft_scale;
+			if (soft_scale != 1)
+				for (const auto &f : nl_problem.forms())
+					if (std::dynamic_pointer_cast<solver::QuadraticPenaltyForm>(f))
+					{
+						const double w = f->solver::Form::weight();
+						scaled_soft.emplace_back(f, w);
+						f->set_weight(w * soft_scale);
+					}
+			const auto restore = [&]() {
+				for (auto &[f, w] : scaled_soft)
+					f->set_weight(w);
+			};
+			try
+			{
+				al_solver.solve_al(nl_problem, sol,
+								   args["solver"]["augmented_lagrangian"]["nonlinear"], args["solver"]["linear"], units.characteristic_length());
+			}
+			catch (...)
+			{
+				restore();
+				throw;
+			}
+			restore();
+			if (!project && !scaled_soft.empty())
+				logger().info("Restored the weights of {} soft constraints for the solve in the reduced space", scaled_soft.size());
+		}
+
+		if (report)
+		{
+			// solve_al checks feasibility of the projection but returns the full AL iterate.
+			const Eigen::VectorXd z = nl_problem.full_to_reduced(sol);
+			const Eigen::VectorXd projected = nl_problem.reduced_to_full(z);
+			if (!projected.allFinite())
+				log_and_throw_error("Non-finite projected displacement.");
+			diagnostics["initial_displacement_norm"] = prev_sol.norm();
+			diagnostics["projection_delta_inf"] = (projected - sol).lpNorm<Eigen::Infinity>();
+			diagnostics["al_subsolves"] = stats.solver_info.size();
+			if (project)
+			{
+				sol = projected;
+				diagnostics["final_displacement_norm"] = sol.norm();
+				diagnostics["hard_residual_inf"] = residual(sol);
+				diagnostics["projection_succeeded"] = true;
+				diagnostics["reduced_iterations"] = 0;
+				stats.solver_info.push_back({{"type", "project"}, {"t", step}, {"info", diagnostics}});
+				return;
+			}
+			// Keep the actual solver to report its termination reason even without track_info.
+			nl_solver = polysolve::nonlinear::Solver::create(
+				args["solver"]["nonlinear"], args["solver"]["linear"],
+				units.characteristic_length() * nl_problem.normalize_forms(), logger());
+		}
+		al_solver.solve_reduced(nl_problem, sol, args["solver"]["nonlinear"],
+								args["solver"]["linear"], units.characteristic_length(), report ? nl_solver : nullptr);
+		if (report)
+		{
+			using namespace polysolve::nonlinear;
+			const auto status = nl_solver->status();
+			const bool converged = status == Status::GradNormTolerance || status == Status::RelGradNormTolerance
+								   || (nl_solver->allow_non_grad_convergence && is_converged_status(status));
+			diagnostics["final_displacement_norm"] = sol.norm();
+			diagnostics["converged"] = converged;
+			diagnostics["termination_reason"] = std::string(status_message(status));
+			diagnostics["reduced_iterations"] = nl_solver->current_criteria().iterations;
+			diagnostics["hard_residual_inf"] = residual(sol);
+			diagnostics["projection_succeeded"] = true;
+			stats.solver_info.back()["info"].update(diagnostics);
+			if (!converged || !sol.allFinite())
+				log_and_throw_error("Reduced solve did not converge: {}", status_message(status));
+		}
+
+		for (const auto &form : nl_problem.forms())
+		{
+			const auto q = std::dynamic_pointer_cast<solver::QuadraticPenaltyForm>(form);
+			if (q && q->enabled() && q->incremental_fitting())
+			{
+				auto &info = stats.solver_info.back()["info"];
+				info["iterations"] = q->fitting_steps();
+				info["max_fitting_distance"] = q->fitting_distance();
+				info["fitting_tolerance"] = q->fitting_tolerance();
+				info["fitting_weight"] = q->penalty_weight();
+			}
+		}
 
 		if (args["space"]["advanced"]["count_flipped_els_continuous"])
 		{
-			const auto invalidList = utils::count_invalid(mesh_->dimension(), space_.basis_list(), space_.geometry_basis_list(), sol);
+			const auto invalidList = utils::count_invalid(
+				mesh_->dimension(), space_.basis_list(), space_.geometry_basis_list(), sol,
+				args["solver"]["advanced"]["conservative_max_iter"], nullptr,
+				solve_data_.elastic_form ? solve_data_.elastic_form->degenerate() : solve_data_.degenerate_mesh.get());
 			logger().debug("Flipped elements (cnt {}) : {}", invalidList.size(), invalidList);
 		}
 
