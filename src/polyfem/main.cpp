@@ -78,7 +78,9 @@ int run_forward_simulation(State &state)
 {
 	state.load_mesh();
 
-	auto *elastic = dynamic_cast<varform::NonlinearElasticVarForm *>(state.variational_formulation.get());
+	varform::NonlinearElasticVarForm *elastic = nullptr;
+	if (state.args["output"]["advanced"]["save_failed_solve"])
+		elastic = dynamic_cast<varform::NonlinearElasticVarForm *>(state.variational_formulation.get());
 	if (elastic)
 		elastic->enable_solve_diagnostics();
 
@@ -89,17 +91,16 @@ int run_forward_simulation(State &state)
 	}
 	catch (const std::exception &error)
 	{
+		if (!elastic)
+			throw;
 		logger().error("Solve failed: {}", error.what());
-		if (elastic)
+		try
 		{
-			try
-			{
-				elastic->save_last_accepted_result();
-			}
-			catch (const std::exception &output_error)
-			{
-				logger().error("Could not export last accepted result: {}", output_error.what());
-			}
+			elastic->save_last_accepted_result();
+		}
+		catch (const std::exception &output_error)
+		{
+			logger().error("Could not export last accepted result: {}", output_error.what());
 		}
 		return EXIT_FAILURE;
 	}

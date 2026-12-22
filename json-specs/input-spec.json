@@ -3092,6 +3092,7 @@
             "curved_mesh_size",
             "save_solve_sequence_debug",
             "save_ccd_debug_meshes",
+            "save_failed_solve",
             "save_time_sequence",
             "save_nl_solve_sequence",
             "spectrum"
@@ -3145,6 +3146,12 @@
         "default": false,
         "type": "bool",
         "doc": "saves AL internal steps, for debugging"
+    },
+    {
+        "pointer": "/output/advanced/save_failed_solve",
+        "default": false,
+        "type": "bool",
+        "doc": "Nonlinear elasticity: if the solve fails, export the last accepted iterate (last_accepted.vtu and last_accepted_solution.txt), and for every line search ended by the static inversion check, the accepted and rejected states (static_check_failure_*). Keeps a copy of the solution after every iteration."
     },
     {
         "pointer": "/output/advanced/save_time_sequence",
