@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -79,6 +80,58 @@ $EndElements
         with h5py.File(out / "state.h5") as f:
             self.assertEqual(f["checkpoint/metadata/dt"][()], 0)
             return f["checkpoint/state/solution"][:], info
+
+    def test_collapsed_corner_vtu(self):
+        for order in (1, 2):
+            with self.subTest(collapsed_tangents=order):
+                self.check_corner(order)
+
+    def check_corner(self, order):
+        # Gmsh P3 tetrahedron. Multiply x (or both x and y) by x+y+z.
+        # The corresponding tangents vanish only at the origin.
+        nodes = np.array([
+            [0, 0, 0], [3, 0, 0], [0, 3, 0], [0, 0, 3], [1, 0, 0], [2, 0, 0],
+            [2, 1, 0], [1, 2, 0], [0, 2, 0], [0, 1, 0], [0, 0, 2], [0, 0, 1],
+            [0, 1, 2], [0, 2, 1], [1, 0, 2], [2, 0, 1], [1, 1, 0], [1, 0, 1],
+            [0, 1, 1], [1, 1, 1],
+        ]) / 3.
+        nodes[:, :order] *= nodes.sum(axis=1, keepdims=True)
+        rows = "".join(f"{i} {x} {y} {z}\n" for i, (x, y, z) in enumerate(nodes, 1))
+        ids = " ".join(map(str, range(1, 21)))
+        (self.inputs / "mesh.msh").write_text(
+            "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n20\n" + rows
+            + f"$EndNodes\n$Elements\n1\n1 29 2 1 1 {ids}\n$EndElements\n")
+        (self.inputs / "edges.txt").write_text("0 4\n" if order == 1 else "0 4\n0 9\n")
+        with h5py.File(self.inputs / "hard.h5", "w") as f:
+            f["A"] = np.eye(4, 20)
+            f["b"] = np.zeros((4, 3))
+        self.case["root_path"] = str(self.inputs)
+        self.case["space"]["discr_order"] = 3
+        self.case["constraints"]["soft"] = []
+        self.case["solver"].update(solve_phase="project", advanced={
+            "check_inversion": "ConservativeStatic", "degenerate_edges": str(self.inputs / "edges.txt")})
+        self.case["output"]["paraview"] = {
+            "file_name": "mesh.vtu", "options": {"force_high_order": True},
+            "fields": ["solution", "energy"]}
+        name = f"collapsed{order}"
+        self.solve(name, self.case)
+        self.check_vtu(name, {"solution": 0., "energy": 3.})
+        self.case["output"]["paraview"]["fields"] = ["energy", "energy_avg", "F", "F_avg"]
+        self.solve(name + "_tensor", self.case)
+        self.check_vtu(name + "_tensor", {"energy": 3., "energy_avg": 3.,
+                                         "F_1": [1., 0., 0.], "F_avg_1": [1., 0., 0.]})
+
+    def check_vtu(self, name, expected):
+        raw = (self.root / name / "mesh.vtu").read_bytes()
+        start = raw.index(b"_", raw.index(b"<AppendedData")) + 1
+        # Undeformed AMIPS is 3 and F is identity, including the corner limit.
+        for field, value in expected.items():
+            offset = re.search(rb'Name="' + field.encode() + rb'"[^>]*offset="(\d+)"', raw[:start])
+            self.assertIsNotNone(offset, field)
+            pos = start + int(offset[1])
+            size = int.from_bytes(raw[pos:pos + 8], "little")
+            values = np.frombuffer(raw, "<f8", size // 8, pos + 8).reshape(20, -1)
+            np.testing.assert_allclose(values, np.broadcast_to(value, values.shape), atol=1e-12)
 
     def test_limit_does_not_publish_a_checkpoint(self):
         self.case["root_path"] = str(self.inputs)

@@ -89,6 +89,9 @@ namespace polyfem::assembler
 						gradient.row(d) += global.val * vals.basis_values[j].grad.row(p) * data.fun(global.index * size() + d);
 			gradient = (gradient * vals.jac_it[p]).eval();
 			const MatrixNd deformation = MatrixNd::Identity(size(), size()) + gradient;
+			// A non-finite matrix can leave LAPACK's LU pivots uninitialized.
+			if (!deformation.allFinite())
+				log_and_throw_error("Non-finite output deformation in element {} at sample {}", data.el_id, p);
 			OutputStress stress(deformation);
 			stress.needs_stress = need_stress;
 			stress.needs_energy = need_energy;
