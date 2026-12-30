@@ -1256,7 +1256,8 @@
             "min_distance_ratio",
             "use_adaptive_dhat",
             "periodic",
-            "adhesion"
+            "adhesion",
+            "collision_pairs"
         ],
         "doc": "Contact handling parameters."
     },
@@ -1426,7 +1427,8 @@
             "linear_map"
         ],
         "optional": [
-            "enabled"
+            "enabled",
+            "collision_body_ids"
         ],
         "default": "skip",
         "doc": "Load a preconstructed collision mesh."
@@ -1493,10 +1495,34 @@
         "doc": ""
     },
     {
+        "pointer": "/contact/collision_mesh/collision_body_ids",
+        "type": "string",
+        "default": "",
+        "doc": "Path to a text file with the collision body IDs of the collision mesh: line i lists the integer IDs of face i (edge i in 2D), one or more, separated by spaces. There must be exactly one line per face. A vertex has the IDs of all its faces, and must be in at least one. When set, two bodies collide only if contact/collision_pairs lists them."
+    },
+    {
         "pointer": "/contact/periodic",
         "default": false,
         "type": "bool",
         "doc": "Set to true to check collision between adjacent periodic cells."
+    },
+    {
+        "pointer": "/contact/collision_pairs",
+        "type": "list",
+        "default": [],
+        "doc": "The pairs of collision bodies that may collide; needs contact/collision_mesh/collision_body_ids. Pairs are [id_a, id_b]; groups [id_a, id_b, id_c, ...] stand for all their pairs. Pairs that are not listed do not collide, including a body with itself: list [id_a, id_a] to allow that. Two faces (or edges) may collide if any of their vertices may, so bodies that share vertices can still collide with themselves next to those. Collisions with obstacles are always allowed. Not applied to the contact between periodic cells (contact/periodic)."
+    },
+    {
+        "pointer": "/contact/collision_pairs/*",
+        "type": "list",
+        "doc": "A pair or group of body IDs."
+    },
+    {
+        "pointer": "/contact/collision_pairs/*/*",
+        "type": "int",
+        "min": -2147483648,
+        "max": 2147483647,
+        "doc": "A body ID."
     },
     {
         "pointer": "/contact/adhesion",
@@ -1911,6 +1937,7 @@
             "bound",
             "smooth_hessian",
             "isometric_hessian",
+            "log_continuation",
             "tau",
             "max_depth",
             "certify_depth",
@@ -1923,6 +1950,42 @@
             "diagnostics"
         ],
         "doc": "Settings of the upper bound of AMIPS on the Bernstein coefficients of det J (solver::BernsteinValidityForm; the Jensen bound by default, see bound), used when the material is \"JensenAMIPS\", and of the isometric energy when it is \"JensenIsometric\": the bound is the energy, the coefficients of every element are certified positive (no inversion anywhere in the element), and they cap each line-search step. The defaults are a complete setup. solver/advanced/check_inversion still applies on top of the certificate."
+    },
+    {
+        "pointer": "/solver/advanced/bernstein_validity/log_continuation",
+        "type": "object",
+        "default": null,
+        "optional": [
+            "elasticity",
+            "k",
+            "initial_gradient",
+            "inner_tolerance"
+        ],
+        "doc": "Independent volume-normalized isometric and log weights for static C0 fitting. Zero k balances initial gradients."
+    },
+    {
+        "pointer": "/solver/advanced/bernstein_validity/log_continuation/elasticity",
+        "type": "float",
+        "default": 0.0,
+        "doc": "Volume-normalized quadratic weight. Zero disables log continuation."
+    },
+    {
+        "pointer": "/solver/advanced/bernstein_validity/log_continuation/k",
+        "type": "float",
+        "default": 0.0,
+        "doc": "Volume-normalized log coefficient. Zero initializes by balancing gradients."
+    },
+    {
+        "pointer": "/solver/advanced/bernstein_validity/log_continuation/initial_gradient",
+        "type": "float",
+        "default": 0.0,
+        "doc": "Original objective gradient norm, supplied on restart."
+    },
+    {
+        "pointer": "/solver/advanced/bernstein_validity/log_continuation/inner_tolerance",
+        "type": "float",
+        "default": 0.0001,
+        "doc": "Euclidean gradient tolerance relative to the original objective gradient norm."
     },
     {
         "pointer": "/solver/advanced/bernstein_validity/enabled",

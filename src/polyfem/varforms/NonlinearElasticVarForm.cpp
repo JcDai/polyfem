@@ -23,12 +23,14 @@
 
 #include <polyfem/solver/ALSolver.hpp>
 #include <polyfem/solver/forms/QuadraticPenaltyForm.hpp>
+#include <polyfem/solver/forms/BernsteinIsometricForm.hpp>
 #include <polyfem/utils/Experiments.hpp>
 #include <polyfem/solver/forms/BernsteinValidityForm.hpp>
 #include <polyfem/solver/forms/InversionCheckForm.hpp>
 #include <polyfem/solver/NLProblem.hpp>
 #include <polyfem/solver/NLHomoProblem.hpp>
 #include <polyfem/solver/forms/PeriodicContactForm.hpp>
+#include <polyfem/solver/forms/lagrangian/BCLagrangianForm.hpp>
 #include <polyfem/solver/forms/lagrangian/MacroStrainLagrangianForm.hpp>
 #include <polyfem/solver/forms/FrictionForm.hpp>
 #include <polyfem/solver/forms/NormalAdhesionForm.hpp>
@@ -46,6 +48,9 @@
 #include <polysolve/nonlinear/Solver.hpp>
 
 #include <algorithm>
+#include <memory>
+#include <set>
+#include <utility>
 #include <cmath>
 #include <fstream>
 #include <limits>
@@ -54,6 +59,47 @@ namespace polyfem::varform
 {
 	using namespace solver;
 	using namespace time_integrator;
+
+	namespace
+	{
+		/// @brief The pairs of collision body IDs that may collide, smaller ID first.
+		/// @param collision_pairs contact/collision_pairs: pairs [a, b], or groups [a, b, c, ...], which
+		/// stand for all the pairs in the group
+		/// @param vertex_body_ids Collision body IDs of each vertex, empty if there are none
+		std::set<std::pair<int, int>> expand_collision_pairs(
+			const json &collision_pairs, const std::vector<std::set<int>> &vertex_body_ids)
+		{
+			if (vertex_body_ids.empty())
+			{
+				if (!collision_pairs.empty())
+					log_and_throw_error(
+						"contact/collision_pairs needs the body IDs of a preconstructed collision mesh (contact/collision_mesh/collision_body_ids)");
+				return {};
+			}
+
+			std::set<int> known_ids;
+			for (const std::set<int> &ids : vertex_body_ids)
+				known_ids.insert(ids.begin(), ids.end());
+
+			std::set<std::pair<int, int>> pairs;
+			for (const json &group : collision_pairs)
+			{
+				const std::vector<int> ids = group.get<std::vector<int>>();
+				if (ids.size() < 2)
+					logger().warn("contact/collision_pairs: {} allows no collision; a pair needs two IDs, [a, a] for a body with itself", group.dump());
+				for (size_t i = 0; i < ids.size(); i++)
+				{
+					if (known_ids.count(ids[i]) == 0)
+						logger().warn("contact/collision_pairs: no face has the body ID {} of {}", ids[i], group.dump());
+					for (size_t j = i + 1; j < ids.size(); j++)
+						pairs.emplace(std::min(ids[i], ids[j]), std::max(ids[i], ids[j]));
+				}
+			}
+			if (pairs.empty())
+				logger().warn("The collision mesh has body IDs but contact/collision_pairs allows no pair: bodies collide only with obstacles");
+			return pairs;
+		}
+	} // namespace
 
 	void NonlinearElasticVarForm::init(const std::string &formulation, const Units &units, const json &args, const std::string &out_path)
 	{
@@ -459,6 +505,7 @@ namespace polyfem::varform
 		Eigen::VectorXi collision_codim_vids;
 		Eigen::MatrixXi collision_edges, collision_triangles;
 		std::vector<Eigen::Triplet<double>> displacement_map_entries;
+		std::vector<std::set<int>> collision_body_ids; // per vertex; empty = no body-pair filtering
 
 		const auto extract_default_collision_mesh = [&]() {
 			if (!mesh.is_volume() && args.at("/space/basis_type"_json_pointer) == "Bernstein")
@@ -504,6 +551,23 @@ namespace polyfem::varform
 					collision_mesh_args["linear_map"].get<std::string>(),
 					in_node_to_node, transformation, collision_vertices, collision_codim_vids,
 					collision_edges, collision_triangles, displacement_map_entries);
+
+				const std::string body_ids_path = collision_mesh_args["collision_body_ids"];
+				if (!body_ids_path.empty())
+				{
+					const Eigen::MatrixXi &primitives =
+						collision_triangles.rows() > 0 ? collision_triangles : collision_edges;
+					collision_body_ids = mesh::load_collision_proxy_collision_body_ids(
+						resources, body_ids_path, primitives, collision_vertices.rows());
+
+					// Only faces have IDs: a free edge or point next to them would never collide with a body.
+					for (const Eigen::VectorXi &vertices : {Eigen::VectorXi(collision_edges.reshaped()), collision_codim_vids})
+						for (const int v : vertices)
+							if (collision_body_ids[v].empty())
+								log_and_throw_error(
+									"Vertex {} of the collision mesh is in no {}, so contact/collision_mesh/collision_body_ids gives it no body ID",
+									v, primitives.cols() == 2 ? "edge" : "face");
+				}
 			}
 			else if (collision_mesh_args.contains("tessellation_type")
 					 && collision_mesh_args["tessellation_type"] == "max_order")
@@ -615,6 +679,34 @@ namespace polyfem::varform
 			return collision_mesh_.to_full_vertex_id(vi) < num_fe_collision_vertices
 				   || collision_mesh_.to_full_vertex_id(vj) < num_fe_collision_vertices;
 		};
+
+		// With body IDs, two bodies collide only if collision_pairs lists them.
+		const auto body_pairs = expand_collision_pairs(args.at("/contact/collision_pairs"_json_pointer), collision_body_ids);
+		if (!collision_body_ids.empty())
+		{
+			struct BodyFilter
+			{
+				std::vector<std::set<int>> vertex_ids;
+				std::set<std::pair<int, int>> pairs;
+			};
+			// Shared because ipc-toolkit copies can_collide at every collision search.
+			const auto body_filter = std::make_shared<const BodyFilter>(BodyFilter{std::move(collision_body_ids), body_pairs});
+
+			collision_mesh_.can_collide = [&collision_mesh_, num_fe_collision_vertices, body_filter](size_t vi, size_t vj) {
+				const size_t full_vi = collision_mesh_.to_full_vertex_id(vi);
+				const size_t full_vj = collision_mesh_.to_full_vertex_id(vj);
+
+				// As above: obstacles do not collide with each other, and always collide with the bodies.
+				if (full_vi >= num_fe_collision_vertices || full_vj >= num_fe_collision_vertices)
+					return full_vi < num_fe_collision_vertices || full_vj < num_fe_collision_vertices;
+
+				for (const int bi : body_filter->vertex_ids[full_vi])
+					for (const int bj : body_filter->vertex_ids[full_vj])
+						if (body_filter->pairs.count({std::min(bi, bj), std::max(bi, bj)}))
+							return true;
+				return false;
+			};
+		}
 
 		collision_mesh_.init_area_jacobians();
 	}
@@ -1563,7 +1655,7 @@ namespace polyfem::varform
 			stats.solver_info.push_back(
 				{{"type", al_weight > 0 ? "al" : "rc"},
 				 {"t", step},
-				 {"info", nl_solver->info()}});
+				 {"info", al_solver.last_solver_info()}}); // nl_solver is not the one that ran: see ALSolver
 			if (al_weight > 0)
 				stats.solver_info.back()["weight"] = al_weight;
 			save_subsolve(stats.solver_info.size(), step, sol);
@@ -1599,6 +1691,73 @@ namespace polyfem::varform
 		{
 			diagnostics = {{"solve_phase", phase}, {"warm_started", checkpoint_reader_.has_value()},
 						   {"initial_hard_residual_inf", residual(sol)}};
+		}
+		// The C0 experiment has only fixed boundary coordinates and quadratic
+		// sample penalties. Remove the solver's common form normalization when
+		// reporting physical gradients and comparing successive checkpoints.
+		const auto &bv = args["solver"]["advanced"]["bernstein_validity"];
+		const json continuation = bv.is_object() ? bv.value("log_continuation", json(nullptr)) : json(nullptr);
+		const bool log_enabled = continuation.is_object() && continuation.value("elasticity", 0.) != 0;
+		auto iso = std::dynamic_pointer_cast<solver::BernsteinIsometricForm>(solve_data_.bernstein_form);
+		json nonlinear = args["solver"]["nonlinear"];
+		double k = 0, S = 0, elasticity = 0, form_scale = 1;
+		const auto gradients = [&](const Eigen::VectorXd &x) {
+			Eigen::VectorXd g, barrier;
+			iso->set_log_weights(elasticity, 0);
+			nl_problem.FullNLProblem::gradient(x, g);
+			iso->set_log_weights(0, 1);
+			iso->first_derivative(x, barrier);
+			iso->set_log_weights(elasticity, k);
+			for (int i : boundary_.boundary_nodes)
+				g(i) = barrier(i) = 0;
+			g *= form_scale;
+			barrier *= form_scale;
+			return std::make_pair(g, barrier);
+		};
+		if (log_enabled)
+		{
+			if (!reduced || !iso || iso->degenerate() || name() != "NonlinearElasticStatic"
+				|| solve_data_.al_form.size() != 1
+				|| !std::dynamic_pointer_cast<solver::BCLagrangianForm>(solve_data_.al_form.front()))
+				log_and_throw_error("Log continuation requires static reduced C0 JensenIsometric fitting");
+			form_scale = nl_problem.normalize_forms();
+			elasticity = continuation.at("elasticity");
+			k = continuation.at("k");
+			S = continuation.at("initial_gradient");
+			const double tol = continuation.at("inner_tolerance");
+			if (!(elasticity > 0 && k >= 0 && S >= 0 && tol > 0) || (checkpoint_reader_ && !(k > 0 && S > 0)))
+				log_and_throw_error("Invalid log continuation weights or checkpoint scales");
+			if (!checkpoint_reader_)
+			{
+				if (!sol.isZero())
+					log_and_throw_error("Log continuation requires a rest start");
+				const auto [g, b] = gradients(sol);
+				S = g.norm();
+				const double local = iso->log_metrics(sol, boundary_.boundary_nodes, 1, 1)["coefficient_force_norm"];
+				// A fixed outer boundary makes the integrated first variation
+				// of log det vanish at rest. Use unassembled coefficient forces.
+				const bool cancel = b.norm() <= 1e-8 * local;
+				if (cancel && k == 0 && !(local > 0))
+					log_and_throw_error("No free log barrier gradients for initialization");
+				if (k == 0)
+					k = S / (cancel ? local : b.norm());
+				diagnostics["initial_barrier_gradient"] = b.norm();
+				diagnostics["initial_force_norm"] = local;
+				diagnostics["gradient_cancellation"] = cancel;
+			}
+			if (!(k > 0 && S > 0 && std::isfinite(k) && std::isfinite(S)))
+				log_and_throw_error("Degenerate log continuation initialization");
+			iso->set_log_weights(elasticity, k);
+			if (std::getenv("POLYFEM_BERNSTEIN_SELFTEST"))
+			{
+				const auto check = iso->self_test(sol);
+				diagnostics["log_gradient_fd_error"] = check.gradient_rel;
+				diagnostics["log_hessian_fd_error"] = check.hessian_rel;
+			}
+			nonlinear["norm_type"] = "Euclidean";
+			nonlinear["grad_norm_tol"] = nonlinear["first_grad_norm_tol"] = tol * S / form_scale;
+			nonlinear["rel_grad_norm_tol"] = 0.;
+			logger().info("Log continuation: k={} initial gradient={} tolerance={}", k, S, tol * S / form_scale);
 		}
 		Eigen::MatrixXd prev_sol = sol;
 		if (!reduced)
@@ -1656,10 +1815,10 @@ namespace polyfem::varform
 			}
 			// Keep the actual solver to report its termination reason even without track_info.
 			nl_solver = polysolve::nonlinear::Solver::create(
-				args["solver"]["nonlinear"], args["solver"]["linear"],
+				nonlinear, args["solver"]["linear"],
 				units.characteristic_length() * nl_problem.normalize_forms(), logger());
 		}
-		al_solver.solve_reduced(nl_problem, sol, args["solver"]["nonlinear"],
+		al_solver.solve_reduced(nl_problem, sol, nonlinear,
 								args["solver"]["linear"], units.characteristic_length(), report ? nl_solver : nullptr);
 		if (report)
 		{
@@ -1673,6 +1832,16 @@ namespace polyfem::varform
 			diagnostics["reduced_iterations"] = nl_solver->current_criteria().iterations;
 			diagnostics["hard_residual_inf"] = residual(sol);
 			diagnostics["projection_succeeded"] = true;
+			if (log_enabled)
+			{
+				const auto [g, b] = gradients(sol);
+				diagnostics.update(iso->log_metrics(sol, boundary_.boundary_nodes, k, S));
+				diagnostics["initial_gradient"] = S;
+				diagnostics["k"] = k;
+				diagnostics["objective_gradient"] = g.norm();
+				diagnostics["barrier_gradient"] = k * b.norm();
+				diagnostics["r_stat"] = (g + k * b).norm() / S;
+			}
 			stats.solver_info.back()["info"].update(diagnostics);
 			if (!converged || !sol.allFinite())
 				log_and_throw_error("Reduced solve did not converge: {}", status_message(status));
